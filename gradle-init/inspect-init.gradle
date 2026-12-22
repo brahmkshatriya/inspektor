@@ -1,0 +1,442 @@
+// Reusable Gradle init script for cross-version Kotlin (2.3-2.5) and Android Lint inspection.
+// Dynamically discovers host-runnable compilations, module kinds, KMP source-set mappings,
+// and compile classpaths without modifying any project files.
+
+def deepLintEnabled = (gradle.startParameter.projectProperties.get("inspektor.deepLint") == "true")
+def scopedInspection = (gradle.startParameter.projectProperties.get("inspektor.scoped") == "true")
+
+def extraLintChecks = [
+    "WrongThread",
+    "Immutable",
+    "NoOp",
+    "MemberExtensionConflict",
+    "StopShip",
+    "AppLinksAutoVerify",
+    "MangledCRLF",
+    "ReflectionAnnotation",
+    "Registered",
+    "UnusedIds",
+    "NewerVersionAvailable",
+    "GradleDependency",
+    "AndroidGradlePluginVersion",
+    "UseKtx",
+    "UseTomlInstead",
+    "IconDuplicates",
+    "UnusedResources",
+]
+if (deepLintEnabled) {
+    extraLintChecks.add("WrongThreadInterprocedural")
+}
+
+def configureLintExt = { lintExt ->
+    if (lintExt == null) return
+    try { lintExt.abortOnError = false } catch (Throwable ignored) {}
+    try { lintExt.checkReleaseBuilds = false } catch (Throwable ignored) {}
+    try { lintExt.checkDependencies = !scopedInspection } catch (Throwable ignored) {}
+    try { lintExt.checkAllWarnings = true } catch (Throwable ignored) {}
+    try { lintExt.xmlReport = true } catch (Throwable ignored) {}
+    try { lintExt.textReport = true } catch (Throwable ignored) {}
+    try {
+        lintExt.enable.addAll(extraLintChecks)
+    } catch (Throwable ignored) {
+        try {
+            extraLintChecks.each { id -> lintExt.enable(id) }
+        } catch (Throwable ignored2) {}
+    }
+}
+
+allprojects { proj ->
+    proj.tasks.matching { task ->
+        def cls = task.class.name
+        cls.contains("KotlinCompile") ||
+            cls.contains("KotlinNativeCompile") ||
+            cls.contains("KotlinJsCompile") ||
+            cls.contains("Kotlin2JsCompile") ||
+            cls.contains("KotlinMetadataCompile") ||
+            cls.contains("KotlinCommonCompile")
+    }.configureEach { task ->
+        try {
+            def opts = task.hasProperty("compilerOptions") ? task.compilerOptions : null
+            if (opts != null) {
+                def appliedExtra = false
+                try {
+                    if (opts.hasProperty("extraWarnings") && opts.extraWarnings != null) {
+                        opts.extraWarnings.set(true)
+                        appliedExtra = true
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    def args = opts.freeCompilerArgs
+                    def existing = args.getOrElse([])
+                    if (!appliedExtra && !existing.contains("-Wextra")) {
+                        args.add("-Wextra")
+                    }
+                    if (!existing.contains("-Xrender-internal-diagnostic-names")) {
+                        args.add("-Xrender-internal-diagnostic-names")
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    if (opts.hasProperty("allWarningsAsErrors") && opts.allWarningsAsErrors != null) {
+                        opts.allWarningsAsErrors.set(false)
+                    }
+                } catch (Throwable ignored) {}
+            } else if (task.hasProperty("kotlinOptions") && task.kotlinOptions != null) {
+                def existing = new ArrayList(task.kotlinOptions.freeCompilerArgs ?: [])
+                if (!existing.contains("-Wextra")) existing.add("-Wextra")
+                if (!existing.contains("-Xrender-internal-diagnostic-names")) existing.add("-Xrender-internal-diagnostic-names")
+                task.kotlinOptions.freeCompilerArgs = existing
+                task.kotlinOptions.allWarningsAsErrors = false
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    ["com.android.application", "com.android.library"].each { pluginId ->
+        proj.plugins.withId(pluginId) {
+            try {
+                def androidExt = proj.extensions.findByName("android")
+                if (androidExt != null && androidExt.hasProperty("lint")) {
+                    configureLintExt(androidExt.lint)
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    proj.plugins.withId("com.android.kotlin.multiplatform.library") {
+        try {
+            if (!proj.pluginManager.hasPlugin("com.android.lint")) {
+                proj.pluginManager.apply("com.android.lint")
+            }
+        } catch (Throwable ignored) {}
+        try {
+            def androidComponentsExt = proj.extensions.findByName("androidComponents")
+            if (androidComponentsExt != null) {
+                androidComponentsExt.finalizeDsl { dsl ->
+                    try {
+                        if (dsl != null && dsl.hasProperty("lint")) {
+                            configureLintExt(dsl.lint)
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+        proj.afterEvaluate {
+            try {
+                def k = proj.extensions.findByName("kotlin")
+                def androidTarget = k?.extensions?.findByName("android") ?: k?.extensions?.findByName("androidLibrary")
+                if (androidTarget != null && androidTarget.hasProperty("lint")) {
+                    configureLintExt(androidTarget.lint)
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    proj.plugins.withId("com.android.lint") {
+        try {
+            configureLintExt(proj.extensions.findByName("lint"))
+        } catch (Throwable ignored) {}
+    }
+}
+
+gradle.projectsEvaluated { g ->
+    def root = g.rootProject
+    if (root.tasks.findByName("listInspectableTasks") != null) return
+
+    def osName = (System.getProperty("os.name") ?: "").toLowerCase()
+    def osArch = (System.getProperty("os.arch") ?: "").toLowerCase()
+    def hostOs = (osName.contains("mac") || osName.contains("darwin")) ? "macos" :
+        (osName.contains("win") ? "mingw" : "linux")
+    def hostArch = (osArch.contains("aarch64") || osArch.contains("arm64")) ? "arm64" : "x64"
+    def expectedKonanTarget = "${hostOs}_${hostArch}"
+
+    def rootPath = root.projectDir.toPath().toAbsolutePath().normalize()
+    def rootDirStr = rootPath.toString()
+    def rootPrefix = rootDirStr + File.separator
+    def compileLines = new LinkedHashSet<String>()
+    def compileTargetLines = new LinkedHashSet<String>()
+    def freshLines = new LinkedHashSet<String>()
+    def lintLines = new LinkedHashSet<String>()
+    def kmpLines = new LinkedHashSet<String>()
+    def moduleKindLines = new LinkedHashSet<String>()
+    def moduleDirLines = new LinkedHashSet<String>()
+    def cpTaskPaths = new ArrayList<String>()
+
+    def isSkippedProject = { p ->
+        def lp = p.path.toLowerCase()
+        lp.contains(":test:") || lp.contains(":tests:") ||
+            lp.endsWith(":test") || lp.endsWith(":tests") ||
+            lp.contains("benchmark") || lp.contains("fixture")
+    }
+
+    root.allprojects.each { p ->
+        def pPath = p.projectDir.toPath().toAbsolutePath().normalize()
+        def modRel = rootPath.relativize(pPath).toString().replace('\\', '/')
+        if (modRel == ".") modRel = ""
+
+        def isLib = p.plugins.hasPlugin("maven-publish") ||
+            p.plugins.hasPlugin("com.vanniktech.maven.publish") ||
+            p.plugins.hasPlugin("java-gradle-plugin") ||
+            p.extensions.findByName("publishing") != null
+        moduleKindLines.add("MODULE_KIND: ${modRel}|${isLib ? 'library' : 'app'}".toString())
+        moduleDirLines.add("MODULE_DIR: ${p.path}|${modRel}".toString())
+
+        def skipProj = isSkippedProject(p)
+        def kotlinExt = null
+        try { kotlinExt = p.extensions.findByName("kotlin") } catch (Throwable ignored) {}
+
+        // Per-project FileCollection so each project resolves only its own configurations
+        // (satisfies Gradle 9 exclusive project lock under org.gradle.parallel=true & config cache).
+        def projCpFiles = p.objects.fileCollection()
+        boolean hasProjCp = false
+        def addCfgToProjCp = { cfg ->
+            try {
+                if (cfg != null && cfg.canBeResolved) {
+                    projCpFiles.from(cfg.incoming.artifactView { view ->
+                        view.lenient = true
+                        view.componentFilter { compId ->
+                            !(compId instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier)
+                        }
+                    }.files)
+                    hasProjCp = true
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // Android bootClasspath (android.jar) via AGP's public androidComponents API
+        try {
+            def ac = p.extensions.findByName("androidComponents")
+            if (ac != null && ac.hasProperty("sdkComponents")) {
+                projCpFiles.from(ac.sdkComponents.bootClasspath)
+                hasProjCp = true
+            }
+        } catch (Throwable ignored) {}
+
+        if (kotlinExt != null && kotlinExt.hasProperty("targets")) {
+            kotlinExt.targets.each { target ->
+                try {
+                    def tName = target.name.toString()
+                    if (tName == "metadata") return
+
+                    def platformName = ""
+                    try {
+                        if (target.hasProperty("platformType") && target.platformType != null) {
+                            platformName = target.platformType.name.toString()
+                        }
+                    } catch (Throwable ignored) {}
+
+                    boolean runnableOnHost = true
+                    if (platformName == "common") {
+                        runnableOnHost = false
+                    } else if (platformName == "native" || target.hasProperty("konanTarget")) {
+                        def ktName = ""
+                        try { ktName = target.konanTarget?.name?.toString()?.toLowerCase() ?: "" } catch (Throwable ignored) {}
+                        runnableOnHost = (ktName == expectedKonanTarget)
+                    }
+                    boolean isFastJvm = (platformName == "jvm" || platformName == "androidJvm")
+
+                    def mainComps = []
+                    target.compilations.each { comp ->
+                        def cName = comp.name.toString()
+                        if (cName.toLowerCase().contains("test")) return
+                        mainComps.add(comp)
+                        // Always export KMP source-set mappings for ALL configured targets (even non-host)
+                        try {
+                            comp.allKotlinSourceSets.each { ss ->
+                                ss.kotlin.srcDirs.each { srcDir ->
+                                    try {
+                                        def dPath = srcDir.toPath().toAbsolutePath().normalize()
+                                        if (!dPath.startsWith(rootPath)) return
+                                        def dRel = rootPath.relativize(dPath).toString().replace('\\', '/')
+                                        if (dRel.contains("/build/") || dRel.startsWith("build/")) return
+                                        kmpLines.add("KMP_SRC: ${modRel}|${tName}|${ss.name}|${dRel}".toString())
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    if (runnableOnHost && !skipProj) {
+                        def hasDebugComp = mainComps.any { it.name.toString().equalsIgnoreCase("debug") }
+                        mainComps.each { comp ->
+                            def cName = comp.name.toString()
+                            if (hasDebugComp && cName.equalsIgnoreCase("release")) return
+                            try {
+                                def cTaskName = comp.hasProperty("compileTaskName") ? comp.compileTaskName :
+                                    (comp.hasProperty("compileTaskProvider") ? comp.compileTaskProvider?.name : null)
+                                def cTask = cTaskName != null ? p.tasks.findByName(cTaskName.toString()) : null
+                                if (cTask != null) {
+                                    compileLines.add("COMPILE: ${cTask.path}".toString())
+                                    compileTargetLines.add("COMPILE_TARGET: ${cTask.path}|${tName}|${isFastJvm}".toString())
+                                    if (isFastJvm) {
+                                        freshLines.add("FRESH_TASK: ${cTask.path}".toString())
+                                    }
+                                    try {
+                                        def cfgName = comp.compileDependencyConfigurationName
+                                        addCfgToProjCp(p.configurations.findByName(cfgName))
+                                    } catch (Throwable ignored) {}
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } else if (!skipProj) {
+            def hasDebugKt = p.tasks.findByName("compileDebugKotlin") != null
+            boolean foundNonKmpCompile = false
+            p.tasks.each { t ->
+                def name = t.name
+                def cls = t.class.name
+                def isKotlinCompile = (
+                    (cls.contains("KotlinCompile") ||
+                     cls.contains("KotlinJsCompile") ||
+                     cls.contains("Kotlin2JsCompile")) &&
+                    name.startsWith("compile") &&
+                    !name.contains("Java")
+                )
+                if (!isKotlinCompile) return
+                if (name.contains("Test") || name.contains("Metadata") ||
+                    name.contains("Benchmark") || name.contains("Fixture") ||
+                    name.contains("CrossCompile")) return
+                if (hasDebugKt && name == "compileReleaseKotlin") return
+                compileLines.add("COMPILE: ${t.path}".toString())
+                freshLines.add("FRESH_TASK: ${t.path}".toString())
+                foundNonKmpCompile = true
+            }
+            if (foundNonKmpCompile) {
+                ["compileClasspath", "debugCompileClasspath", "mainCompileClasspath"].each { cfgName ->
+                    addCfgToProjCp(p.configurations.findByName(cfgName))
+                }
+            }
+        }
+
+        if (hasProjCp && p.tasks.findByName("_inspectExportClasspath") == null) {
+            def localCp = projCpFiles
+            def rPrefix = rootPrefix
+            def hasNativeTargets = (kotlinExt != null && kotlinExt.hasProperty("targets") &&
+                kotlinExt.targets.any { t ->
+                    try { t.hasProperty("konanTarget") || t.platformType?.name?.toString() == "native" } catch (Throwable ignored) { false }
+                })
+            def projectKonanTargets = new LinkedHashSet<String>()
+            if (hasNativeTargets) {
+                kotlinExt.targets.each { t ->
+                    try {
+                        if (t.hasProperty("konanTarget") && t.konanTarget != null) {
+                            def ktName = t.konanTarget.name?.toString()
+                            if (ktName) projectKonanTargets.add(ktName)
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            def knVersion = ""
+            if (hasNativeTargets) {
+                p.tasks.each { t ->
+                    if (knVersion.isEmpty() && t.class.name.contains("KotlinNativeCompile") && t.hasProperty("kotlinNativeVersion")) {
+                        try { knVersion = t.kotlinNativeVersion?.toString() ?: "" } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            p.tasks.register("_inspectExportClasspath") {
+                group = "verification"
+                description = "Exports resolved compile classpath entries for standalone inspection."
+                doLast {
+                    def seen = new LinkedHashSet<String>()
+                    try {
+                        localCp.files.each { File f ->
+                            try {
+                                if (f == null || !f.exists()) return
+                                def n = f.name.toLowerCase()
+                                def isDirKlib = f.isDirectory() && new File(f, "default/linkdata").isDirectory()
+                                if (!n.endsWith(".jar") && !n.endsWith(".klib") && !isDirKlib) return
+                                def abs = f.toPath().toAbsolutePath().normalize().toString()
+                                if (abs.startsWith(rPrefix)) {
+                                    def rel = abs.substring(rPrefix.length()).replace('\\', '/')
+                                    if (rel.contains("/build/") || rel.startsWith("build/")) return
+                                }
+                                seen.add(abs)
+                            } catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable ignored) {}
+                    if (hasNativeTargets) {
+                        try {
+                            def konanData = System.getenv("KONAN_DATA_DIR") ?: (System.getProperty("user.home") + File.separator + ".konan")
+                            def konanDir = new File(konanData)
+                            if (konanDir.isDirectory()) {
+                                def candidates = konanDir.listFiles()?.findAll { d ->
+                                    d.isDirectory() && d.name.startsWith("kotlin-native-prebuilt-") &&
+                                        (knVersion.isEmpty() || d.name.endsWith("-${knVersion}"))
+                                }?.sort { it.name }
+                                def chosen = candidates ? candidates.last() : null
+                                if (chosen != null) {
+                                    def stdlibKlib = new File(chosen, "klib/common/stdlib")
+                                    if (stdlibKlib.isDirectory()) {
+                                        seen.add(stdlibKlib.toPath().toAbsolutePath().normalize().toString())
+                                    }
+                                    def commonizedRoot = new File(chosen, "klib/commonized")
+                                    if (commonizedRoot.isDirectory() && !projectKonanTargets.isEmpty()) {
+                                        def verDirs = commonizedRoot.listFiles()?.findAll { it.isDirectory() }?.sort { it.name }
+                                        def verDir = verDirs?.find { !knVersion.isEmpty() && it.name == knVersion } ?: (verDirs ? verDirs.last() : null)
+                                        if (verDir != null) {
+                                            File bestPosix = null
+                                            int bestSize = -1
+                                            verDir.listFiles()?.each { groupDir ->
+                                                if (!groupDir.isDirectory()) return
+                                                def gName = groupDir.name
+                                                if (!gName.startsWith("(") || !gName.endsWith(")")) return
+                                                def members = gName.substring(1, gName.length() - 1).split(",")
+                                                    .collect { it.trim() }.findAll { !it.isEmpty() }
+                                                if (members.size() < 2) return
+                                                if (!members.every { it in projectKonanTargets }) return
+                                                def posixDir = new File(groupDir, "org.jetbrains.kotlin.native.platform.posix")
+                                                if (posixDir.isDirectory() && members.size() > bestSize) {
+                                                    bestSize = members.size()
+                                                    bestPosix = posixDir
+                                                }
+                                            }
+                                            if (bestPosix != null) {
+                                                seen.add(bestPosix.toPath().toAbsolutePath().normalize().toString())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    seen.each { println "CLASSPATH: ${it}" }
+                }
+            }
+            cpTaskPaths.add(p.path == ":" ? ":_inspectExportClasspath" : "${p.path}:_inspectExportClasspath".toString())
+        }
+
+        // Android Lint tasks (prefer lintDebug, then KMP lintAndroidMain, then generic lint)
+        def prefix = p.path == ":" ? "" : p.path
+        if (p.tasks.findByName("lintDebug") != null) {
+            lintLines.add("LINT: ${prefix}:lintDebug".toString())
+        } else if (p.tasks.findByName("lintAndroidMain") != null) {
+            lintLines.add("LINT: ${prefix}:lintAndroidMain".toString())
+        } else if (p.tasks.findByName("lint") != null) {
+            lintLines.add("LINT: ${prefix}:lint".toString())
+        }
+    }
+
+    def outCompile = new ArrayList<String>(compileLines)
+    def outCompileTargets = new ArrayList<String>(compileTargetLines)
+    def outFresh = new ArrayList<String>(freshLines)
+    def outLint = new ArrayList<String>(lintLines)
+    def outKmp = new ArrayList<String>(kmpLines)
+    def outModKind = new ArrayList<String>(moduleKindLines)
+    def outModDir = new ArrayList<String>(moduleDirLines)
+
+    root.tasks.register("listInspectableTasks") {
+        group = "verification"
+        description = "Lists host-runnable Kotlin compile tasks, Android Lint tasks, module kinds, KMP source-set mappings, and compile classpaths."
+        dependsOn(cpTaskPaths)
+        doLast {
+            outCompile.each { println it }
+            outCompileTargets.each { println it }
+            outFresh.each { println it }
+            outLint.each { println it }
+            outModKind.each { println it }
+            outModDir.each { println it }
+            outKmp.each { println it }
+        }
+    }
+}

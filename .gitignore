@@ -1,0 +1,19 @@
+# Gradle
+.gradle/
+**/build/
+local.properties
+
+# Kotlin / JVM
+.kotlin/
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# Python
+__pycache__/
+*.py[cod]
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store

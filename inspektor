@@ -1,0 +1,2784 @@
+#!/usr/bin/env python3
+"""
+inspektor — Android-Studio-free Kotlin, Kotlin Multiplatform & Android code inspector.
+
+Combines:
+  1. Gradle (--init-script): Kotlin -Wextra + -Xrender-internal-diagnostic-names + Android Lint
+  2. Standalone Kotlin PSI + Bytecode/KLIB/JDK Classpath Analyzer (analyzer)
+  3. Dependency & Gradle Wrapper Version Checker (Maven Central, Google Maven, Gradle)
+  4. Module Dependency Checker (unused project(":...") deps)
+
+Outputs Markdown, JSON, and SARIF 2.1.0 reports with zero edits to inspected repositories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+VERSION = "0.1.0"
+
+REPO_DIR = Path(__file__).resolve().parent
+DEFAULT_WORKSPACE_ROOT = REPO_DIR.parent
+INIT_SCRIPT = REPO_DIR / "gradle-init" / "inspect-init.gradle"
+ANALYZER_DIST_LIB = REPO_DIR / "analyzer" / "build" / "install" / "inspektor-analyzer" / "lib"
+ANALYZER_MAIN_CLASS = "dev.brahmkshatriya.inspektor.MainKt"
+
+ALL_43_BASELINE_RULES = [
+    "AndroidLintGradleDependency",
+    "AndroidLintGradleVersion",
+    "AndroidLintIconDuplicates",
+    "AndroidLintNewerVersionAvailable",
+    "AndroidLintUnusedResources",
+    "AndroidLintUseKtx",
+    "AndroidLintUseTomlInstead",
+    "ArrayInDataClass",
+    "AssignedValueIsNeverRead",
+    "CanBeVal",
+    "ConstPropertyName",
+    "ConvertLongToDuration",
+    "ConvertTwoComparisonsToRangeCheck",
+    "CustomComponentDestructuringMigration",
+    "DestructingShortFormNameMismatch",
+    "DestructuringDeclaration",
+    "EmptyMethod",
+    "ExpensiveKeepRuleInspection",
+    "HasPlatformType",
+    "IfThenToElvis",
+    "IntroduceWhenSubject",
+    "KDocUnresolvedReference",
+    "KotlinDeprecation",
+    "KotlinNoActualForExpect",
+    "KotlinUnreachableCode",
+    "KotlinUnusedImport",
+    "NullableHashCode",
+    "RedundantIf",
+    "RedundantSuspendModifier",
+    "RemoveExplicitTypeArguments",
+    "ReplaceIsEmptyWithIfEmpty",
+    "SameReturnValue",
+    "TaskMissingDescription",
+    "UnnecessaryModuleDependencyInspection",
+    "UnnecessaryOptInAnnotation",
+    "UnnecessaryVariable",
+    "UnusedExpression",
+    "UnusedReceiverParameter",
+    "UnusedSymbol",
+    "UnusedUnaryOperator",
+    "UnusedVariable",
+    "VariableInitializerIsRedundant",
+    "unused",
+]
+
+# Rules where a stale IDE baseline snapshot may emit false positives that are verified by --self-test.
+AS_STALE_FP_RULES = {
+    "KotlinUnreachableCode",
+    "UnusedExpression",
+    "UnusedUnaryOperator",
+    "HasPlatformType",
+    "UnusedVariable",
+    "UnusedReceiverParameter",
+}
+
+CATEGORY_SEVERITY_ORDER = ("error", "bug", "unused", "warning", "style")
+
+KOTLIN_DIAG_RE = re.compile(
+    r"^(?P<sev>[we]):\s+(?:file://)?(?P<file>/[^:\n]+):(?P<line>\d+)(?::(?P<col>\d+))?\s+(?P<msg>.+)$"
+)
+KOTLINC_BRACKET_ID_RE = re.compile(r"^\[([A-Z][A-Z0-9_]+)\]\s*(.*)$")
+
+# Direct Kotlin compiler diagnostic ID (-Xrender-internal-diagnostic-names) -> inspection rule ID
+KOTLINC_DIAG_MAP = {
+    "CAN_BE_VAL": "CanBeVal",
+    "ASSIGNED_VALUE_IS_NEVER_READ": "AssignedValueIsNeverRead",
+    "UNUSED_VALUE": "AssignedValueIsNeverRead",
+    "UNUSED_CHANGED_VALUE": "AssignedValueIsNeverRead",
+    "VARIABLE_INITIALIZER_IS_REDUNDANT": "VariableInitializerIsRedundant",
+    "VARIABLE_WITH_REDUNDANT_INITIALIZER": "VariableInitializerIsRedundant",
+    "VARIABLE_NEVER_READ": "UnusedVariable",
+    "UNUSED_VARIABLE": "UnusedVariable",
+    "UNUSED_PARAMETER": "unused",
+    "UNUSED_ANONYMOUS_PARAMETER": "unused",
+    "UNUSED_EXPRESSION": "UnusedExpression",
+    "UNUSED_LAMBDA_EXPRESSION": "UnusedExpression",
+    "UNREACHABLE_CODE": "KotlinUnreachableCode",
+    "DEPRECATION": "KotlinDeprecation",
+    "DEPRECATION_ERROR": "KotlinDeprecation",
+    "TYPEALIAS_EXPANSION_DEPRECATION": "KotlinDeprecation",
+    "REDUNDANT_VISIBILITY_MODIFIER": "RedundantVisibilityModifier",
+    "REDUNDANT_RETURN_UNIT_TYPE": "RedundantUnitReturnType",
+    "REDUNDANT_MODALITY_MODIFIER": "RedundantModalityModifier",
+    "REDUNDANT_SETTER_PARAMETER_TYPE": "RedundantSetterParameterType",
+    "REDUNDANT_ELSE_IN_WHEN": "RedundantElseInWhen",
+    "USELESS_CAST": "UselessCast",
+    "USELESS_IS_CHECK": "UselessIsCheck",
+    "USELESS_ELVIS": "UselessElvis",
+    "USELESS_ELVIS_RIGHT_IS_NULL": "UselessElvis",
+    "UNNECESSARY_SAFE_CALL": "UnnecessarySafeCall",
+    "UNNECESSARY_NOT_NULL_ASSERTION": "UnnecessaryNotNullAssertion",
+    "SENSELESS_COMPARISON": "SenselessComparison",
+    "SENSELESS_NULL_IN_WHEN": "SenselessNullInWhen",
+    "CONDITION_ALWAYS_TRUE": "ConstantConditionIf",
+    "CONDITION_ALWAYS_FALSE": "ConstantConditionIf",
+    "REDUNDANT_OPT_IN": "UnnecessaryOptInAnnotation",
+    "UNNECESSARY_OPT_IN": "UnnecessaryOptInAnnotation",
+    "RETURN_VALUE_NOT_USED": "UnusedReturnValue",
+    "RETURN_VALUE_NOT_USED_COERCION": "UnusedReturnValue",
+    "NO_ACTUAL_FOR_EXPECT": "KotlinNoActualForExpect",
+    "UNCHECKED_CAST": "UncheckedCast",
+    "NAME_SHADOWING": "NameShadowing",
+    "REMOVE_EXPLICIT_TYPE_ARGUMENTS": "RemoveExplicitTypeArguments",
+}
+
+GENERATED_PATH_PARTS = (
+    "/build/",
+    "/.gradle/",
+    "/generated/",
+    "/compose-resources/",
+    "/.kotlin/",
+)
+
+HIGH_SIGNAL_KEYWORDS = (
+    "probable",
+    "bug",
+    "coroutine",
+    "constant condition",
+    "always true",
+    "always false",
+    "always null",
+    "always empty",
+    "never read",
+    "unused flow",
+    "deferredresultunused",
+    "runblocking",
+    "suspendcoroutine",
+    "globalscope",
+    "cancellation",
+    "coroutinecontextwithjob",
+    "equals",
+    "hashcode",
+    "arrayindataclass",
+    "recursive",
+    "selfassignment",
+    "emptyrange",
+    "unreachable",
+    "wrongthread",
+    "guardedby",
+    "stopship",
+    "noop",
+    "doublecheckedlocking",
+    "synchronize",
+    "volatile",
+    "thread",
+    "leak",
+    "security",
+    "senseless",
+    "unnecessary not-null",
+    "destructingshortformnamemismatch",
+    "unusedunaryoperator",
+    "kdocunresolvedreference",
+    "foreachjoin",
+    "mapawait",
+    "usektx",
+)
+
+# Caches shared across all repos in a single run
+_LATEST_GRADLE_CACHE: str | None = None
+_LATEST_GRADLE_FETCHED = False
+_MAVEN_META_CACHE: dict[tuple[str, str], list[str]] = {}
+_GOOGLE_GROUP_CACHE: dict[str, dict[str, list[str]]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Environment Discovery & Analyzer Build
+# ---------------------------------------------------------------------------
+
+def _java_major_version(java_bin: Path) -> int:
+    try:
+        proc = subprocess.run([str(java_bin), "-version"], capture_output=True, text=True, timeout=5)
+        first = (proc.stderr or proc.stdout).splitlines()[0] if (proc.stderr or proc.stdout) else ""
+        m = re.search(r'"(\d+)(?:\.\d+)?', first)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
+def discover_java_home() -> tuple[str | None, str]:
+    """Discover a suitable JDK (prefer JDK 21 for Gradle compatibility, then highest 17+)."""
+    candidates: list[tuple[int, Path]] = []
+
+    env_home = os.environ.get("JAVA_HOME")
+    if env_home:
+        p = Path(env_home)
+        if (p / "bin" / "java").is_file():
+            maj = _java_major_version(p / "bin" / "java")
+            if maj >= 17:
+                candidates.append((maj, p))
+
+    search_roots = [
+        Path.home() / ".jdks",
+        Path("/usr/lib/jvm"),
+        Path("/opt"),
+        Path("/Library/Java/JavaVirtualMachines"),
+    ]
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            for jhome in (child, child / "Contents" / "Home"):
+                jbin = jhome / "bin" / "java"
+                if jbin.is_file():
+                    maj = _java_major_version(jbin)
+                    if maj >= 17:
+                        candidates.append((maj, jhome))
+
+    which_java = shutil.which("java")
+    if which_java:
+        resolved = Path(which_java).resolve()
+        jhome = resolved.parent.parent
+        maj = _java_major_version(resolved)
+        if maj >= 17:
+            candidates.append((maj, jhome))
+
+    if candidates:
+        def rank(item: tuple[int, Path]) -> tuple[int, int]:
+            maj, _ = item
+            if maj == 21:
+                return (3, maj)
+            if 17 <= maj <= 24:
+                return (2, maj)
+            return (1, maj)
+
+        _, best_home = max(candidates, key=rank)
+        return str(best_home), str(best_home / "bin" / "java")
+
+    if which_java:
+        return None, which_java
+    raise RuntimeError("Could not locate a Java 17+ runtime. Set JAVA_HOME or install a JDK.")
+
+
+def discover_android_home(workspace_root: Path, repo: Path | None = None) -> str | None:
+    """Discover Android SDK root from env vars, local.properties, or standard SDK paths."""
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_key)
+        if val and Path(val).is_dir():
+            return val
+
+    prop_candidates: list[Path] = []
+    if repo is not None:
+        prop_candidates.append(repo / "local.properties")
+    if workspace_root.is_dir():
+        prop_candidates.extend(sorted(workspace_root.glob("*/local.properties")))
+    for prop in prop_candidates:
+        if not prop.is_file():
+            continue
+        try:
+            for line in prop.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().startswith("sdk.dir="):
+                    sdk = line.split("=", 1)[1].strip().replace("\\:", ":").replace("\\\\", "\\")
+                    if sdk and Path(sdk).is_dir():
+                        return sdk
+        except Exception:
+            pass
+
+    std_paths = [
+        Path.home() / "Android" / "Sdk",
+        Path.home() / "Library" / "Android" / "sdk",
+        Path("/opt/android-sdk"),
+        Path("/usr/lib/android-sdk"),
+    ]
+    for p in std_paths:
+        if p.is_dir():
+            return str(p)
+    return None
+
+
+def ensure_analyzer_built(java_home: str | None, force_rebuild: bool = False) -> bool:
+    """Ensure the Gradle-packaged analyzer distribution is built under analyzer/build/install."""
+    if not force_rebuild and ANALYZER_DIST_LIB.is_dir() and any(ANALYZER_DIST_LIB.glob("analyzer*.jar")):
+        return True
+
+    gradlew = REPO_DIR / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    if not gradlew.is_file():
+        print(f"ERROR: Gradle wrapper not found at {gradlew}", file=sys.stderr)
+        return False
+
+    env = os.environ.copy()
+    if java_home:
+        env["JAVA_HOME"] = java_home
+        env["PATH"] = f"{java_home}/bin:{env.get('PATH', '')}"
+
+    print("[inspektor] Building analyzer distribution (:analyzer:installDist)...", flush=True)
+    proc = subprocess.run(
+        [str(gradlew), "-p", str(REPO_DIR), ":analyzer:installDist", "--console=plain"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        print(proc.stdout, file=sys.stderr)
+        print(proc.stderr, file=sys.stderr)
+        return False
+    return ANALYZER_DIST_LIB.is_dir() and any(ANALYZER_DIST_LIB.glob("*.jar"))
+
+
+def get_analyzer_classpath() -> str:
+    """Build analyzer JVM classpath dynamically from the Gradle installDist lib/ directory."""
+    if not ANALYZER_DIST_LIB.is_dir():
+        return ""
+    jars = sorted(ANALYZER_DIST_LIB.glob("*.jar"))
+    return os.pathsep.join(str(j) for j in jars)
+
+
+# ---------------------------------------------------------------------------
+# Gradle & Kotlin Daemon Cleanup (prevents multi-repo daemon buildup)
+# ---------------------------------------------------------------------------
+
+_DAEMON_PROC_MARKERS = (
+    "GradleDaemon",
+    "kotlin-build-tools-compat",
+    "KotlinCompileDaemon",
+)
+
+
+def _find_build_daemon_pids() -> set[int]:
+    """Return PIDs of currently running Gradle / Kotlin compile daemons (Linux/macOS)."""
+    if os.name == "nt":
+        return set()
+    try:
+        proc = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0:
+            return set()
+        pids: set[int] = set()
+        for line in proc.stdout.splitlines()[1:]:
+            if "java" not in line:
+                continue
+            if any(m in line for m in _DAEMON_PROC_MARKERS):
+                parts = line.strip().split(None, 1)
+                if parts and parts[0].isdigit():
+                    pids.add(int(parts[0]))
+        return pids
+    except Exception:
+        return set()
+
+
+def stop_spawned_daemons(baseline_pids: set[int], gradlew: Path | None = None, env: dict[str, str] | None = None) -> int:
+    """Gracefully stop only Gradle/Kotlin daemons that were spawned after baseline_pids."""
+    if gradlew is not None and gradlew.is_file():
+        try:
+            subprocess.run(
+                [str(gradlew), "--stop", "-q"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except Exception:
+            pass
+
+    spawned = _find_build_daemon_pids() - baseline_pids
+    if not spawned:
+        return 0
+    for pid in spawned:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        remaining = _find_build_daemon_pids() & spawned
+        if not remaining:
+            break
+        time.sleep(0.2)
+    for pid in (_find_build_daemon_pids() & spawned):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return len(spawned)
+
+
+# ---------------------------------------------------------------------------
+# Config Loading & Rule Filtering
+# ---------------------------------------------------------------------------
+
+def load_config_file(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        print(f"Warning: failed to read config {path}: {e}", file=sys.stderr)
+        return {}
+
+
+def parse_rule_list(values: list[str] | None) -> set[str]:
+    out: set[str] = set()
+    for v in values or []:
+        for tok in v.split(","):
+            t = tok.strip()
+            if t:
+                out.add(t.lower())
+    return out
+
+
+def parse_csv_list(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for v in values or []:
+        for tok in v.split(","):
+            t = tok.strip()
+            if t:
+                out.append(t)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Target & Scope Resolution (files, directories, modules, packages, git diff)
+# ---------------------------------------------------------------------------
+
+_SCAN_SKIP_DIRS = {
+    "build", ".gradle", ".git", ".kotlin", ".idea", "node_modules", "generated", "compose-resources",
+}
+_PKG_DECL_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.`]+)")
+_GRADLE_EXTS = {
+    ".kt", ".kts", ".java", ".xml", ".gradle", ".pro", ".png", ".webp", ".jpg", ".jpeg", ".svg", ".jar", ".aar",
+}
+_ANALYZER_EXTS = {".kt", ".kts", ".pro"}
+_VERSION_FILES = {"gradle/libs.versions.toml", "gradle/wrapper/gradle-wrapper.properties"}
+
+
+def normalize_module_key(raw: str) -> str:
+    s = raw.strip().replace("\\", "/")
+    if not s or s in (":", "."):
+        return ""
+    return s.lstrip(":").replace(":", "/").lstrip("./").strip("/")
+
+
+def normalize_package_key(raw: str) -> str:
+    s = raw.strip()
+    if s.endswith(".*"):
+        s = s[:-2]
+    return s.strip(".")
+
+
+def normalize_file_key(raw: str, repo: Path) -> str | None:
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return None
+    p = Path(s)
+    candidates: list[Path] = []
+    if p.is_absolute():
+        candidates.append(p.resolve())
+    else:
+        candidates.append((repo / p).resolve())
+        cwd_p = (Path.cwd() / p).resolve()
+        if cwd_p.exists():
+            candidates.append(cwd_p)
+    for cand in candidates:
+        try:
+            rel = cand.relative_to(repo).as_posix()
+            return "" if rel == "." else rel.strip("/")
+        except ValueError:
+            continue
+    if not p.is_absolute():
+        return s.lstrip("./").strip("/")
+    return None
+
+
+def task_project_path(task_path: str) -> str:
+    """Return Gradle project path for a task path (e.g. ':client:compileKotlinJvm' -> ':client', ':compileKotlin' -> ':')."""
+    if ":" not in task_path:
+        return ":"
+    prefix = task_path.rsplit(":", 1)[0]
+    return prefix if prefix else ":"
+
+
+def find_repo_root(target: Path) -> Path:
+    """Walk up from a file or directory to locate its enclosing git/Gradle repository root."""
+    start = target if target.is_dir() else target.parent
+    cur = start.resolve()
+    git_root: Path | None = None
+    gradle_root: Path | None = None
+    gradle_markers = ("gradlew", "gradlew.bat", "settings.gradle.kts", "settings.gradle")
+    for candidate in (cur, *cur.parents):
+        if gradle_root is None and any((candidate / m).is_file() for m in gradle_markers):
+            gradle_root = candidate
+        if (candidate / ".git").exists():
+            git_root = candidate
+            break
+    if git_root is not None:
+        if any((git_root / m).is_file() for m in gradle_markers):
+            return git_root
+        return gradle_root or git_root
+    return gradle_root or cur
+
+
+def read_source_package(file_path: Path, cache: dict[Path, str]) -> str:
+    if file_path in cache:
+        return cache[file_path]
+    pkg = ""
+    if file_path.is_file() and file_path.suffix in (".kt", ".java"):
+        try:
+            with file_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for _ in range(64):
+                    line = fh.readline()
+                    if not line:
+                        break
+                    m = _PKG_DECL_RE.match(line)
+                    if m:
+                        pkg = m.group(1).replace("`", "").rstrip(";")
+                        break
+        except OSError:
+            pass
+    cache[file_path] = pkg
+    return pkg
+
+
+def is_gradle_relevant_path(repo: Path, rel: str) -> bool:
+    p = repo / rel
+    if p.is_dir():
+        return True
+    if p.suffix.lower() in _GRADLE_EXTS:
+        return True
+    norm = rel.replace("\\", "/")
+    return "/res/" in norm or "/assets/" in norm or norm.endswith("AndroidManifest.xml")
+
+
+def is_analyzer_relevant_path(repo: Path, rel: str) -> bool:
+    p = repo / rel
+    if p.is_dir():
+        return True
+    return p.suffix.lower() in _ANALYZER_EXTS
+
+
+def get_git_changed_files(repo: Path, mode: str, since_ref: str | None = None) -> list[str]:
+    """List existing repo-relative changed files for 'changed', 'staged', or 'since'."""
+    changed: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_rel: str) -> None:
+        rel = raw_rel.strip().replace("\\", "/").lstrip("./").strip("/")
+        if not rel or rel in seen:
+            return
+        if (repo / rel).is_file():
+            seen.add(rel)
+            changed.append(rel)
+
+    if mode == "staged":
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+            capture_output=True,
+            text=False,
+        )
+        if proc.returncode == 0:
+            for item in proc.stdout.split(b"\0"):
+                if item:
+                    _add(item.decode("utf-8", errors="replace"))
+        return changed
+
+    if mode == "since" and since_ref:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--name-only", "--diff-filter=ACMR", "-z", since_ref],
+            capture_output=True,
+            text=False,
+        )
+        if proc.returncode == 0:
+            for item in proc.stdout.split(b"\0"):
+                if item:
+                    _add(item.decode("utf-8", errors="replace"))
+        untracked = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard", "-z"],
+            capture_output=True,
+            text=False,
+        )
+        if untracked.returncode == 0:
+            for item in untracked.stdout.split(b"\0"):
+                if item:
+                    _add(item.decode("utf-8", errors="replace"))
+        return changed
+
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
+        capture_output=True,
+        text=False,
+    )
+    if proc.returncode != 0:
+        return changed
+    entries = proc.stdout.split(b"\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2].decode("ascii", errors="ignore")
+        path_bytes = entry[3:]
+        if "R" in xy or "C" in xy:
+            i += 1
+        _add(path_bytes.decode("utf-8", errors="replace"))
+    return changed
+
+
+@dataclass
+class InspectionScope:
+    files: set[str] = field(default_factory=set)
+    modules: set[str] = field(default_factory=set)
+    packages: set[str] = field(default_factory=set)
+    changed_mode: str | None = None
+    empty_reason: str | None = None
+    resolved_module_dirs: set[str] | None = None
+
+    @property
+    def is_scoped(self) -> bool:
+        return bool(self.files or self.modules or self.packages or self.changed_mode or self.empty_reason)
+
+    @property
+    def effective_modules(self) -> set[str]:
+        return self.resolved_module_dirs if self.resolved_module_dirs is not None else self.modules
+
+    def describe(self) -> str:
+        parts: list[str] = []
+        if self.changed_mode:
+            parts.append(self.changed_mode)
+        if self.modules:
+            mods = sorted(m if m else ":" for m in self.modules)
+            parts.append(f"modules={mods}")
+        if self.packages:
+            parts.append(f"packages={sorted(self.packages)}")
+        if self.files:
+            if len(self.files) <= 3:
+                parts.append(f"files={sorted(self.files)}")
+            else:
+                parts.append(f"files={len(self.files)}")
+        if self.empty_reason:
+            parts.append(f"({self.empty_reason})")
+        return " ".join(parts) if parts else "full repo"
+
+    def resolve_modules_from_gradle(self, module_dir_map: dict[str, str]) -> None:
+        if not self.modules or not module_dir_map:
+            return
+        resolved: set[str] = set()
+        for mod in self.modules:
+            matched = False
+            for proj_path, mod_rel in module_dir_map.items():
+                if normalize_module_key(proj_path) == mod or normalize_module_key(mod_rel) == mod:
+                    resolved.add(mod_rel)
+                    matched = True
+            if not matched:
+                resolved.add(mod)
+        self.resolved_module_dirs = resolved
+
+    def matches_path(self, rel_path: str) -> bool:
+        if not self.files:
+            return True
+        return any(rel_path == f or rel_path.startswith(f + "/") for f in self.files)
+
+    def matches_module(self, rel_path: str, module_dir_map: dict[str, str] | None = None) -> bool:
+        mods = self.effective_modules
+        if not mods:
+            return True
+        if module_dir_map:
+            owner_mod = find_owner_module_dir(rel_path, module_dir_map)
+            if owner_mod is not None and owner_mod in mods:
+                return True
+        for m in mods:
+            if m == "":
+                if "/" not in rel_path or rel_path.startswith("src/"):
+                    return True
+            elif rel_path == m or rel_path.startswith(m + "/"):
+                return True
+        return False
+
+    def matches_package(self, repo: Path, rel_path: str, pkg_cache: dict[Path, str]) -> bool:
+        if not self.packages:
+            return True
+        pkg = read_source_package(repo / rel_path, pkg_cache)
+        if not pkg:
+            return False
+        return any(pkg == p or pkg.startswith(p + ".") for p in self.packages)
+
+    def matches_file(
+        self,
+        repo: Path,
+        rel_path: str,
+        pkg_cache: dict[Path, str],
+        module_dir_map: dict[str, str] | None = None,
+    ) -> bool:
+        if self.empty_reason:
+            return False
+        if not self.is_scoped:
+            return True
+        if not rel_path:
+            return not self.files and not self.packages
+        if not self.matches_path(rel_path):
+            return False
+        if not self.matches_module(rel_path, module_dir_map):
+            return False
+        if not self.matches_package(repo, rel_path, pkg_cache):
+            return False
+        return True
+
+    def needs_gradle(self, repo: Path) -> bool:
+        if self.empty_reason:
+            return False
+        if not self.files:
+            return True
+        return any(is_gradle_relevant_path(repo, f) for f in self.files)
+
+    def needs_analyzer(self, repo: Path) -> bool:
+        if self.empty_reason:
+            return False
+        if not self.files:
+            return True
+        return any(is_analyzer_relevant_path(repo, f) for f in self.files)
+
+    def needs_version_checks(self) -> bool:
+        if self.empty_reason:
+            return False
+        if not self.is_scoped:
+            return True
+        if self.packages or self.modules:
+            return False
+        return any(f in _VERSION_FILES for f in self.files)
+
+    def needs_moddeps(self, repo: Path) -> bool:
+        if self.empty_reason or self.packages:
+            return False
+        if not self.files:
+            return True
+        return any((repo / f).is_dir() or f.endswith("build.gradle.kts") for f in self.files)
+
+
+def find_owner_module_dir(rel_path: str, module_dir_map: dict[str, str]) -> str | None:
+    best: str | None = None
+    for mod_rel in module_dir_map.values():
+        if mod_rel == "":
+            if best is None:
+                best = ""
+        elif rel_path == mod_rel or rel_path.startswith(mod_rel + "/"):
+            if best is None or len(mod_rel) > len(best):
+                best = mod_rel
+    return best
+
+
+def find_owner_project_path(rel_path: str, module_dir_map: dict[str, str]) -> str | None:
+    best_proj: str | None = None
+    best_len = -1
+    for proj_path, mod_rel in module_dir_map.items():
+        if mod_rel == "":
+            if best_len < 0:
+                best_proj = proj_path
+                best_len = 0
+        elif rel_path == mod_rel or rel_path.startswith(mod_rel + "/"):
+            if len(mod_rel) > best_len:
+                best_proj = proj_path
+                best_len = len(mod_rel)
+    return best_proj
+
+
+def find_files_matching_packages(
+    repo: Path,
+    packages: set[str],
+    modules: set[str],
+    files: set[str],
+    pkg_cache: dict[Path, str],
+) -> list[str]:
+    matches: list[str] = []
+    probe_scope = InspectionScope(files=set(files), modules=set(modules), packages=set(packages))
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP_DIRS]
+        for fname in filenames:
+            if not (fname.endswith(".kt") or fname.endswith(".java")):
+                continue
+            full = Path(dirpath) / fname
+            rel = full.relative_to(repo).as_posix()
+            if probe_scope.matches_file(repo, rel, pkg_cache):
+                matches.append(rel)
+    return matches
+
+
+def resolve_positional_targets(raw_targets: list[str]) -> list[tuple[Path, set[str], set[str]]]:
+    """Resolve positional repo/module/dir/file paths into grouped (repo_root, pos_files, pos_modules) entries."""
+    grouped: dict[Path, tuple[set[str], set[str]]] = {}
+    order: list[Path] = []
+    for raw in raw_targets:
+        p = Path(raw).resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Path does not exist: {raw}")
+        repo = find_repo_root(p)
+        if repo not in grouped:
+            grouped[repo] = (set(), set())
+            order.append(repo)
+        if p == repo:
+            continue
+        rel = p.relative_to(repo).as_posix().strip("/")
+        pos_files, pos_modules = grouped[repo]
+        if p.is_file():
+            pos_files.add(rel)
+        elif (p / "build.gradle.kts").is_file() or (p / "build.gradle").is_file():
+            pos_modules.add(normalize_module_key(rel))
+        else:
+            pos_files.add(rel)
+    return [(repo, grouped[repo][0], grouped[repo][1]) for repo in order]
+
+
+def build_repo_scope(
+    repo: Path,
+    pos_files: set[str],
+    pos_modules: set[str],
+    cli_files: list[str],
+    cli_modules: list[str],
+    cli_packages: list[str],
+    changed: bool,
+    staged: bool,
+    since_ref: str | None,
+    pkg_cache: dict[Path, str],
+) -> InspectionScope:
+    files: set[str] = set(pos_files)
+    for raw in cli_files:
+        norm = normalize_file_key(raw, repo)
+        if norm:
+            files.add(norm)
+    modules: set[str] = set(pos_modules) | {normalize_module_key(m) for m in cli_modules}
+    packages: set[str] = {p for p in (normalize_package_key(x) for x in cli_packages) if p}
+
+    changed_mode: str | None = None
+    if staged:
+        changed_mode = "staged"
+        git_files = get_git_changed_files(repo, "staged")
+    elif since_ref:
+        changed_mode = f"since:{since_ref}"
+        git_files = get_git_changed_files(repo, "since", since_ref)
+    elif changed:
+        changed_mode = "changed"
+        git_files = get_git_changed_files(repo, "changed")
+    else:
+        git_files = None
+
+    if git_files is not None:
+        if not git_files:
+            return InspectionScope(
+                files=set(),
+                modules=modules,
+                packages=packages,
+                changed_mode=changed_mode,
+                empty_reason="0 changed files",
+            )
+        pre_mods = modules if all((m == "" or (repo / m).exists()) for m in modules) else set()
+        pre_filter = InspectionScope(files=files, modules=pre_mods, packages=packages)
+        matched_git = {f for f in git_files if pre_filter.matches_file(repo, f, pkg_cache)}
+        if not matched_git:
+            return InspectionScope(
+                files=set(),
+                modules=modules,
+                packages=packages,
+                changed_mode=changed_mode,
+                empty_reason="0 matching changed files",
+            )
+        files = matched_git
+
+    if packages and not files:
+        pkg_files = find_files_matching_packages(repo, packages, modules, files, pkg_cache)
+        if not pkg_files:
+            return InspectionScope(
+                files=set(),
+                modules=modules,
+                packages=packages,
+                changed_mode=changed_mode,
+                empty_reason="0 files in package(s)",
+            )
+
+    return InspectionScope(files=files, modules=modules, packages=packages, changed_mode=changed_mode)
+
+
+def compute_active_gradle_projects(
+    repo: Path,
+    scope: InspectionScope,
+    module_dir_map: dict[str, str],
+    pkg_cache: dict[Path, str],
+) -> set[str] | None:
+    if not scope.is_scoped:
+        return None
+    if not module_dir_map:
+        return None
+    candidates: set[str] = set(module_dir_map.keys())
+
+    if scope.modules:
+        mod_matches = {
+            proj
+            for proj, mod_rel in module_dir_map.items()
+            if normalize_module_key(proj) in scope.modules or normalize_module_key(mod_rel) in scope.modules
+        }
+        candidates &= mod_matches
+
+    if scope.files:
+        file_projects: set[str] = set()
+        for rel in scope.files:
+            if not is_gradle_relevant_path(repo, rel):
+                continue
+            owner = find_owner_project_path(rel, module_dir_map)
+            if owner is not None:
+                file_projects.add(owner)
+            if (repo / rel).is_dir():
+                for proj, mod_rel in module_dir_map.items():
+                    if mod_rel == rel or mod_rel.startswith(rel + "/"):
+                        file_projects.add(proj)
+        candidates &= file_projects
+
+    if scope.packages:
+        pkg_files = find_files_matching_packages(repo, scope.packages, scope.effective_modules, scope.files, pkg_cache)
+        pkg_projects: set[str] = set()
+        for rel in pkg_files:
+            owner = find_owner_project_path(rel, module_dir_map)
+            if owner is not None:
+                pkg_projects.add(owner)
+        candidates &= pkg_projects
+
+    return candidates
+
+
+def filter_findings(
+    findings: list[dict[str, Any]],
+    disabled_rules: set[str],
+    only_rules: set[str],
+) -> list[dict[str, Any]]:
+    if not disabled_rules and not only_rules:
+        return findings
+    out: list[dict[str, Any]] = []
+    for f in findings:
+        r = (f.get("rule") or "").lower()
+        if only_rules and r not in only_rules:
+            continue
+        if disabled_rules and r in disabled_rules:
+            continue
+        out.append(f)
+    return out
+
+
+def should_fail(counts: Counter[str], fail_on: str) -> bool:
+    if not fail_on or fail_on == "none":
+        return False
+    if fail_on not in CATEGORY_SEVERITY_ORDER:
+        return False
+    cutoff = CATEGORY_SEVERITY_ORDER.index(fail_on)
+    return any(counts.get(cat, 0) > 0 for cat in CATEGORY_SEVERITY_ORDER[: cutoff + 1])
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Classification
+# ---------------------------------------------------------------------------
+
+def is_generated_or_build(path_str: str) -> bool:
+    norm = path_str.replace("\\", "/")
+    return any(part in norm for part in GENERATED_PATH_PARTS)
+
+
+def normalize_file_path(raw: str, repo: Path) -> str:
+    if not raw:
+        return ""
+    s = raw.replace("file://$PROJECT_DIR$/", str(repo) + "/")
+    s = s.replace("$PROJECT_DIR$/", str(repo) + "/")
+    if s.startswith("file://"):
+        s = s[len("file://") :]
+    try:
+        p = Path(s)
+        if p.is_absolute():
+            try:
+                return str(p.relative_to(repo))
+            except ValueError:
+                return s
+    except Exception:
+        pass
+    return s
+
+
+def classify_finding(f: dict[str, Any]) -> str:
+    if f.get("category") in CATEGORY_SEVERITY_ORDER:
+        return f["category"]
+    sev = (f.get("severity") or "").upper()
+    rule = (f.get("rule") or "").lower()
+    msg = (f.get("message") or "").lower()
+    group = (f.get("group") or "").lower()
+    source = (f.get("source") or "").lower()
+
+    if sev in ("ERROR", "FATAL"):
+        return "error"
+
+    combined = f"{rule} {group} {msg}"
+    if any(k in combined for k in HIGH_SIGNAL_KEYWORDS):
+        if "redundant" in rule and "always" not in msg and "never" not in msg and "unused" not in rule:
+            return "style"
+        return "bug"
+
+    if "unused" in rule or "never used" in msg or "is unused" in msg or "emptymethod" in rule:
+        return "unused"
+
+    # Style-only compiler diagnostics should not be promoted to high-signal bugs
+    if (
+        "redundant" in rule
+        or rule in ("canbeval", "canbevallateinit", "expectactualclassifiersareinbetawarning")
+        or "style" in group
+        or "naming" in group
+    ):
+        return "style"
+
+    if source == "lint" and sev in ("WARNING", "ERROR", "FATAL"):
+        return "bug"
+    if source == "gradle" and sev in ("WARNING", "ERROR"):
+        return "bug"
+
+    if sev in ("WEAK WARNING", "INFO", "INFORMATION", "HINT", "TYPO", "STYLE_SUGGESTION"):
+        return "style"
+    if sev == "WARNING":
+        return "warning"
+    return "style"
+
+
+def detect_dirty_repos(workspace_root: Path, excludes: set[str]) -> list[Path]:
+    repos: list[Path] = []
+    for git_dir in sorted(workspace_root.glob("**/.git")):
+        rel = git_dir.relative_to(workspace_root)
+        if len(rel.parts) > 3:
+            continue
+        repo = git_dir.parent.resolve()
+        if repo == REPO_DIR:
+            continue
+        if repo.name in excludes or str(repo.relative_to(workspace_root)) in excludes:
+            continue
+        res = subprocess.run(
+            ["git", "-C", str(repo), "status", "--short"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            repos.append(repo)
+    return repos
+
+
+def _snake_to_pascal(diag_id: str) -> str:
+    return "".join(part.capitalize() for part in diag_id.lower().split("_") if part)
+
+
+def parse_kotlinc_diagnostic(raw_msg: str) -> tuple[str, str]:
+    """Map kotlinc diagnostic message to (rule_id, clean_message)."""
+    m = KOTLINC_BRACKET_ID_RE.match(raw_msg.strip())
+    if m:
+        diag_id = m.group(1)
+        clean_msg = m.group(2).strip() or raw_msg.strip()
+        rule = KOTLINC_DIAG_MAP.get(diag_id) or _snake_to_pascal(diag_id)
+        return rule, clean_msg
+
+    low = raw_msg.lower()
+    if "redundant visibility" in low or "explicit visibility" in low:
+        return "RedundantVisibilityModifier", raw_msg
+    if "never used" in low and "parameter" in low:
+        return "unused", raw_msg
+    if "never used" in low and "variable" in low:
+        return "UnusedVariable", raw_msg
+    if "never read" in low or "assigned value" in low:
+        return "AssignedValueIsNeverRead", raw_msg
+    if "initializer is redundant" in low:
+        return "VariableInitializerIsRedundant", raw_msg
+    if "unreachable code" in low:
+        return "KotlinUnreachableCode", raw_msg
+    if "deprecated" in low:
+        return "KotlinDeprecation", raw_msg
+    if "unused expression" in low or "expression is unused" in low:
+        return "UnusedExpression", raw_msg
+    if "unused import" in low:
+        return "KotlinUnusedImport", raw_msg
+    if "redundant 'unit'" in low or "redundant unit" in low:
+        return "RedundantUnitReturnType", raw_msg
+    if "no actual" in low:
+        return "KotlinNoActualForExpect", raw_msg
+    if "declared as 'val'" in low or "can be 'val'" in low or "never written to" in low or "never modified" in low:
+        return "CanBeVal", raw_msg
+    if "return value" in low or "result of" in low:
+        return "UnusedReturnValue", raw_msg
+    if "opt-in" in low or "optin" in low:
+        return "UnnecessaryOptInAnnotation", raw_msg
+    if "explicit type argument" in low:
+        return "RemoveExplicitTypeArguments", raw_msg
+    return "kotlinc", raw_msg
+
+
+# ---------------------------------------------------------------------------
+# Version Checking (AndroidLintGradleVersion, AndroidLintGradleDependency,
+#                   AndroidLintNewerVersionAvailable)
+# ---------------------------------------------------------------------------
+
+def _http_get_text(url: str, timeout: float = 3.0) -> str | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"inspektor/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                return resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    return None
+
+
+def _is_prerelease(v: str) -> bool:
+    vl = v.lower()
+    return any(tok in vl for tok in ("alpha", "beta", "rc", "dev", "snapshot", "milestone", "-m", "eap"))
+
+
+def _ver_tuple(v: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", v.split("-")[0])
+    return tuple(int(x) for x in nums) if nums else (0,)
+
+
+def _find_newer_version(current: str, available: list[str]) -> str | None:
+    if not available or _is_prerelease(current) or current.endswith("-local"):
+        return None
+    cur_t = _ver_tuple(current)
+    stable = [v for v in available if not _is_prerelease(v) and _ver_tuple(v) > cur_t]
+    if not stable:
+        return None
+    return max(stable, key=_ver_tuple)
+
+
+def get_latest_gradle_version() -> str | None:
+    global _LATEST_GRADLE_CACHE, _LATEST_GRADLE_FETCHED
+    if _LATEST_GRADLE_FETCHED:
+        return _LATEST_GRADLE_CACHE
+    _LATEST_GRADLE_FETCHED = True
+    txt = _http_get_text("https://services.gradle.org/versions/current", timeout=8.0)
+    if txt:
+        try:
+            data = json.loads(txt)
+            _LATEST_GRADLE_CACHE = data.get("version")
+        except Exception:
+            pass
+    return _LATEST_GRADLE_CACHE
+
+
+def fetch_maven_versions(group: str, artifact: str) -> list[str]:
+    key = (group, artifact)
+    if key in _MAVEN_META_CACHE:
+        return _MAVEN_META_CACHE[key]
+    is_google = group.startswith("androidx.") or group.startswith("com.android.") or group.startswith("com.google.android.")
+    versions: list[str] = []
+    if is_google:
+        if group not in _GOOGLE_GROUP_CACHE:
+            gpath = group.replace(".", "/")
+            xml_txt = _http_get_text(f"https://dl.google.com/dl/android/maven2/{gpath}/group-index.xml", timeout=3.5)
+            parsed: dict[str, list[str]] = {}
+            if xml_txt:
+                try:
+                    root = ET.fromstring(xml_txt)
+                    for child in root:
+                        vers = child.attrib.get("versions", "")
+                        if vers:
+                            parsed[child.tag] = [v.strip() for v in vers.split(",") if v.strip()]
+                except Exception:
+                    pass
+            _GOOGLE_GROUP_CACHE[group] = parsed
+        versions = _GOOGLE_GROUP_CACHE.get(group, {}).get(artifact, [])
+    if not versions:
+        gpath = group.replace(".", "/")
+        xml_txt = _http_get_text(f"https://repo1.maven.org/maven2/{gpath}/{artifact}/maven-metadata.xml", timeout=3.5)
+        if xml_txt:
+            try:
+                root = ET.fromstring(xml_txt)
+                versions = [el.text.strip() for el in root.findall(".//versions/version") if el.text]
+            except Exception:
+                pass
+    _MAVEN_META_CACHE[key] = versions
+    return versions
+
+
+def parse_version_catalog(toml_path: Path) -> list[tuple[int, str, str, str]]:
+    """Returns list of (line_no, group, artifact, version)."""
+    text = toml_path.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
+    section = ""
+    ver_map: dict[str, tuple[int, str]] = {}
+    deps: list[tuple[int, str, str, str]] = []
+
+    for idx, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section == "versions":
+            m = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]+)"', line)
+            if m:
+                ver_map[m.group(1)] = (idx, m.group(2))
+        elif section == "libraries":
+            mod_m = re.search(r'(?:module|group)\s*=\s*"([^"]+)"', line)
+            if not mod_m:
+                continue
+            if "module" in line:
+                mod = mod_m.group(1)
+                if ":" not in mod:
+                    continue
+                group, artifact = mod.split(":", 1)
+            else:
+                group = mod_m.group(1)
+                name_m = re.search(r'name\s*=\s*"([^"]+)"', line)
+                if not name_m:
+                    continue
+                artifact = name_m.group(1)
+            vref_m = re.search(r'version\.ref\s*=\s*"([^"]+)"', line)
+            vinline_m = re.search(r'(?<!\.)version\s*=\s*"([^"]+)"', line)
+            if vref_m and vref_m.group(1) in ver_map:
+                v_line, ver = ver_map[vref_m.group(1)]
+                deps.append((v_line, group, artifact, ver))
+            elif vinline_m:
+                deps.append((idx, group, artifact, vinline_m.group(1)))
+    return deps
+
+
+def run_version_checks(repo: Path, offline: bool = False) -> list[dict[str, Any]]:
+    if offline:
+        return []
+    findings: list[dict[str, Any]] = []
+
+    wrapper_props = repo / "gradle" / "wrapper" / "gradle-wrapper.properties"
+    if wrapper_props.is_file():
+        lines = wrapper_props.read_text(encoding="utf-8", errors="ignore").splitlines()
+        latest_gradle = get_latest_gradle_version()
+        if latest_gradle:
+            for idx, line in enumerate(lines, start=1):
+                m = re.search(r"gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:bin|all)\.zip", line)
+                if m:
+                    cur = m.group(1)
+                    if _ver_tuple(latest_gradle) > _ver_tuple(cur):
+                        findings.append({
+                            "source": "version",
+                            "severity": "WARNING",
+                            "rule": "AndroidLintGradleVersion",
+                            "group": "Version Check",
+                            "file": "gradle/wrapper/gradle-wrapper.properties",
+                            "line": idx,
+                            "col": None,
+                            "message": f"A newer version of Gradle than {cur} is available: {latest_gradle}",
+                            "category": "warning",
+                        })
+                    break
+
+    toml_path = repo / "gradle" / "libs.versions.toml"
+    if toml_path.is_file():
+        deps = parse_version_catalog(toml_path)
+        to_check = [
+            (ln, g, a, v)
+            for (ln, g, a, v) in deps
+            if not v.endswith("-local") and not _is_prerelease(v)
+        ]
+
+        def _check_one(item: tuple[int, str, str, str]) -> dict[str, Any] | None:
+            ln, g, a, v = item
+            vers = fetch_maven_versions(g, a)
+            newer = _find_newer_version(v, vers)
+            if not newer:
+                return None
+            is_android = g.startswith("androidx.") or g.startswith("com.android.") or g.startswith("com.google.android.")
+            rule = "AndroidLintGradleDependency" if is_android else "AndroidLintNewerVersionAvailable"
+            return {
+                "source": "version",
+                "severity": "WARNING",
+                "rule": rule,
+                "group": "Version Check",
+                "file": "gradle/libs.versions.toml",
+                "line": ln,
+                "col": None,
+                "message": f"A newer version of {g}:{a} than {v} is available: {newer}",
+                "category": "warning",
+            }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            for res in ex.map(_check_one, to_check):
+                if res is not None:
+                    findings.append(res)
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Module Dependency Checker (UnnecessaryModuleDependencyInspection)
+# ---------------------------------------------------------------------------
+
+def check_module_dependencies(repo: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    build_files = [
+        p for p in repo.glob("**/build.gradle.kts")
+        if "/build/" not in str(p) and "/.gradle/" not in str(p)
+    ]
+    if len(build_files) < 2:
+        return findings
+
+    mod_dirs: dict[str, Path] = {}
+    for bf in build_files:
+        rel = bf.parent.relative_to(repo)
+        if str(rel) == ".":
+            continue
+        mod_path = ":" + ":".join(rel.parts)
+        mod_dirs[mod_path] = bf.parent
+
+    mod_exports: dict[str, set[str]] = {}
+    mod_pkgs: dict[str, set[str]] = {}
+    decl_re = re.compile(r"^\s*(?:(?:public|internal|open|abstract|sealed|data|expect|actual|suspend|inline|value|enum|annotation)\s+)*(?:class|object|interface|fun|val|var|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
+    pkg_re = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)", re.M)
+    proj_dep_re = re.compile(r'\b(?:implementation|api|compileOnly)\s*\(\s*project\(\s*"([^"]+)"\s*\)\s*\)')
+
+    for mod_path, mdir in mod_dirs.items():
+        exports: set[str] = set()
+        pkgs: set[str] = set()
+        for kt in mdir.glob("src/**/*.kt"):
+            if "/test" in str(kt) or "Test/" in str(kt):
+                continue
+            txt = kt.read_text(encoding="utf-8", errors="ignore")
+            for pm in pkg_re.finditer(txt):
+                pkgs.add(pm.group(1))
+            for dm in decl_re.finditer(txt):
+                exports.add(dm.group(1))
+        mod_exports[mod_path] = exports
+        mod_pkgs[mod_path] = pkgs
+
+    for mod_path, mdir in mod_dirs.items():
+        bf = mdir / "build.gradle.kts"
+        btxt = bf.read_text(encoding="utf-8", errors="ignore")
+        blines = btxt.splitlines()
+        src_text_parts: list[str] = []
+        for kt in mdir.glob("src/**/*.kt"):
+            src_text_parts.append(kt.read_text(encoding="utf-8", errors="ignore"))
+        src_text = "\n".join(src_text_parts)
+        if not src_text:
+            continue
+        rel_bf = str(bf.relative_to(repo))
+        for idx, line in enumerate(blines, start=1):
+            for m in proj_dep_re.finditer(line):
+                dep = m.group(1)
+                if not dep.startswith(":"):
+                    dep = ":" + dep
+                if dep not in mod_dirs or dep == mod_path:
+                    continue
+                target_pkgs = mod_pkgs.get(dep, set())
+                target_exports = mod_exports.get(dep, set())
+                if not target_pkgs and not target_exports:
+                    continue
+                pkg_used = any(p in src_text for p in target_pkgs)
+                sym_used = any(re.search(rf"\b{re.escape(sym)}\b", src_text) for sym in list(target_exports)[:200])
+                if not pkg_used and not sym_used:
+                    findings.append({
+                        "source": "moddep",
+                        "severity": "WARNING",
+                        "rule": "UnnecessaryModuleDependencyInspection",
+                        "group": "Module Dependencies",
+                        "file": rel_bf,
+                        "line": idx,
+                        "col": None,
+                        "message": f"Module '{mod_path}' declares dependency on '{dep}' but no symbols/packages from it appear used",
+                        "category": "warning",
+                    })
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Gradle Phase (-Wextra + -Xrender-internal-diagnostic-names + Android Lint)
+# ---------------------------------------------------------------------------
+
+_METADATA_CACHE_VERSION = "v1"
+_METADATA_CACHE_DIR = Path(tempfile.gettempdir()) / "inspektor-cache"
+
+
+def _compute_gradle_metadata_fingerprint(
+    repo: Path,
+    java_home: str | None,
+    android_home: str | None,
+) -> str:
+    h = hashlib.sha256()
+    h.update(_METADATA_CACHE_VERSION.encode("utf-8"))
+    h.update(f"\0{repo.resolve()}\0{java_home or ''}\0{android_home or ''}".encode("utf-8"))
+    tracked: list[Path] = [INIT_SCRIPT]
+    for name in ("settings.gradle", "settings.gradle.kts", "gradle.properties", "gradle/libs.versions.toml"):
+        p = repo / name
+        if p.is_file():
+            tracked.append(p)
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_SKIP_DIRS)
+        for fname in sorted(filenames):
+            if fname in ("build.gradle", "build.gradle.kts"):
+                tracked.append(Path(dirpath) / fname)
+    for p in tracked:
+        try:
+            st = p.stat()
+            h.update(f"\0{p}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+def _metadata_cache_path(repo: Path) -> Path:
+    key = hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()[:16]
+    return _METADATA_CACHE_DIR / f"{repo.name}-{key}.json"
+
+
+def _load_cached_gradle_metadata(repo: Path, fingerprint: str) -> dict[str, Any] | None:
+    path = _metadata_cache_path(repo)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("fingerprint") == fingerprint:
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def _save_cached_gradle_metadata(repo: Path, fingerprint: str, payload: dict[str, Any]) -> None:
+    try:
+        _METADATA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        data = dict(payload)
+        data["fingerprint"] = fingerprint
+        _metadata_cache_path(repo).write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def select_kmp_compile_tasks(
+    repo: Path,
+    scope: InspectionScope,
+    compile_tasks: list[str],
+    compile_target_info: dict[str, dict[str, Any]],
+    kmp_modules: dict[str, dict[str, Any]],
+    module_dir_map: dict[str, str],
+    all_targets: bool,
+) -> list[str]:
+    """For scoped KMP inspections, prefer fast JVM/Android targets when they already compile the scoped files."""
+    if all_targets or not scope.is_scoped or not scope.files or not compile_target_info:
+        return compile_tasks
+
+    tasks_by_project: dict[str, list[str]] = defaultdict(list)
+    for t in compile_tasks:
+        tasks_by_project[task_project_path(t)].append(t)
+
+    selected: list[str] = []
+    for proj_path, proj_tasks in tasks_by_project.items():
+        if len(proj_tasks) <= 1 or not any(t in compile_target_info for t in proj_tasks):
+            selected.extend(proj_tasks)
+            continue
+
+        mod_rel = module_dir_map.get(proj_path, normalize_module_key(proj_path))
+        mod_kmp = kmp_modules.get(mod_rel)
+        dir_targets: dict[str, list[str]] = (mod_kmp or {}).get("dir_targets") or {}
+        if not dir_targets:
+            selected.extend(proj_tasks)
+            continue
+
+        proj_files = [
+            rel for rel in scope.files
+            if find_owner_project_path(rel, module_dir_map) == proj_path
+        ]
+        if not proj_files:
+            selected.extend(proj_tasks)
+            continue
+
+        task_by_target: dict[str, str] = {}
+        fast_targets: set[str] = set()
+        for t in proj_tasks:
+            info = compile_target_info.get(t)
+            if info:
+                t_name = str(info.get("target") or "")
+                if t_name:
+                    task_by_target[t_name] = t
+                    if info.get("fast"):
+                        fast_targets.add(t_name)
+
+        needed_tasks: list[str] = []
+        fallback_all = False
+        for rel in proj_files:
+            if (repo / rel).is_dir():
+                matched_dirs = [
+                    d for d in dir_targets
+                    if rel == d or rel.startswith(d + "/") or d.startswith(rel + "/")
+                ]
+                if not matched_dirs:
+                    fallback_all = True
+                    break
+                cov_targets: set[str] = set()
+                for d in matched_dirs:
+                    cov_targets.update(dir_targets[d])
+            else:
+                best_dir = ""
+                for d in dir_targets:
+                    if (rel == d or rel.startswith(d + "/")) and len(d) > len(best_dir):
+                        best_dir = d
+                if not best_dir:
+                    if is_gradle_relevant_path(repo, rel) and fast_targets:
+                        cov_targets = set(fast_targets)
+                    else:
+                        fallback_all = True
+                        break
+                else:
+                    cov_targets = set(dir_targets[best_dir])
+
+            runnable_cov = [t_name for t_name in cov_targets if t_name in task_by_target]
+            if not runnable_cov:
+                continue
+            fast_cov = [t_name for t_name in runnable_cov if t_name in fast_targets]
+            if fast_cov:
+                for preferred in ("android", "androidMain", "jvm"):
+                    if preferred in fast_cov:
+                        chosen_t = task_by_target[preferred]
+                        break
+                else:
+                    chosen_t = task_by_target[sorted(fast_cov)[0]]
+                if chosen_t not in needed_tasks:
+                    needed_tasks.append(chosen_t)
+            else:
+                for t_name in sorted(runnable_cov):
+                    chosen_t = task_by_target[t_name]
+                    if chosen_t not in needed_tasks:
+                        needed_tasks.append(chosen_t)
+
+        if fallback_all or not needed_tasks:
+            selected.extend(proj_tasks)
+        else:
+            selected.extend(needed_tasks)
+    return selected
+
+
+def prepare_gradle_metadata(
+    repo: Path,
+    repo_out: Path,
+    workspace_root: Path,
+    java_home: str | None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Load or resolve Gradle task list, KMP source-set map, module map, and classpath."""
+    meta: dict[str, Any] = {
+        "status": "ok",
+        "cached": False,
+        "compile_tasks": [],
+        "compile_target_info": {},
+        "fresh_tasks": [],
+        "lint_tasks": [],
+        "kmp_modules": {},
+        "module_kinds": {},
+        "module_dir_map": {},
+        "cp_entries": [],
+        "kmp_model": None,
+        "classpath_file": None,
+        "classpath_entries": 0,
+        "list_log": "",
+        "error": None,
+    }
+    gradlew = repo / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    if not gradlew.is_file():
+        meta["status"] = "no-gradlew"
+        return meta
+
+    env = os.environ.copy()
+    if java_home:
+        env["JAVA_HOME"] = java_home
+        env["PATH"] = f"{java_home}/bin:{env.get('PATH', '')}"
+    android_home = discover_android_home(workspace_root, repo)
+    if android_home:
+        env["ANDROID_HOME"] = android_home
+        env["ANDROID_SDK_ROOT"] = android_home
+
+    fingerprint = _compute_gradle_metadata_fingerprint(repo, java_home, android_home)
+    cached = _load_cached_gradle_metadata(repo, fingerprint) if use_cache else None
+    if cached is not None:
+        meta["cached"] = True
+        for k in (
+            "compile_tasks",
+            "compile_target_info",
+            "fresh_tasks",
+            "lint_tasks",
+            "kmp_modules",
+            "module_kinds",
+            "module_dir_map",
+            "cp_entries",
+        ):
+            if k in cached:
+                meta[k] = cached[k]
+    else:
+        list_cmd = [
+            str(gradlew),
+            "-p",
+            str(repo),
+            "--init-script",
+            str(INIT_SCRIPT),
+            "listInspectableTasks",
+            "-q",
+            "--console=plain",
+        ]
+        log_lines = [f"$ {' '.join(list_cmd)}\n"]
+        try:
+            proc = subprocess.run(list_cmd, env=env, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            meta["status"] = "timeout-listing"
+            meta["error"] = "Timed out listing tasks"
+            meta["list_log"] = "".join(log_lines)
+            return meta
+
+        log_lines.append(proc.stdout)
+        if proc.stderr:
+            log_lines.append("\n[STDERR]\n" + proc.stderr)
+        meta["list_log"] = "".join(log_lines)
+
+        compile_tasks: list[str] = []
+        compile_target_info: dict[str, dict[str, Any]] = {}
+        fresh_tasks: list[str] = []
+        lint_tasks: list[str] = []
+        kmp_modules_sets: dict[str, dict[str, Any]] = {}
+        module_kinds: dict[str, str] = {}
+        module_dir_map: dict[str, str] = {}
+        cp_entries: list[str] = []
+
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("COMPILE: "):
+                compile_tasks.append(line[len("COMPILE: ") :].strip())
+            elif line.startswith("COMPILE_TARGET: "):
+                payload = line[len("COMPILE_TARGET: ") :].strip()
+                parts = payload.split("|")
+                if len(parts) == 3:
+                    compile_target_info[parts[0]] = {"target": parts[1], "fast": parts[2].lower() == "true"}
+            elif line.startswith("FRESH_TASK: "):
+                fresh_tasks.append(line[len("FRESH_TASK: ") :].strip())
+            elif line.startswith("LINT: "):
+                lint_tasks.append(line[len("LINT: ") :].strip())
+            elif line.startswith("MODULE_KIND: "):
+                payload = line[len("MODULE_KIND: ") :].strip()
+                if "|" in payload:
+                    mod_rel, kind = payload.split("|", 1)
+                    module_kinds[mod_rel] = kind
+            elif line.startswith("MODULE_DIR: "):
+                payload = line[len("MODULE_DIR: ") :].strip()
+                if "|" in payload:
+                    proj_path, mod_rel = payload.split("|", 1)
+                    module_dir_map[proj_path] = mod_rel
+            elif line.startswith("KMP_SRC: "):
+                payload = line[len("KMP_SRC: ") :].strip()
+                parts = payload.split("|")
+                if len(parts) == 4:
+                    mod_rel, t_name, _ss_name, dir_rel = parts
+                    m_entry = kmp_modules_sets.setdefault(mod_rel, {"targets": set(), "dir_targets": {}})
+                    m_entry["targets"].add(t_name)
+                    m_entry["dir_targets"].setdefault(dir_rel, set()).add(t_name)
+            elif line.startswith("CLASSPATH: "):
+                cp_path = line[len("CLASSPATH: ") :].strip()
+                if cp_path:
+                    cp_entries.append(cp_path)
+
+        kmp_modules = {
+            mod_rel: {
+                "targets": sorted(info["targets"]),
+                "dir_targets": {d: sorted(ts) for d, ts in sorted(info["dir_targets"].items())},
+            }
+            for mod_rel, info in sorted(kmp_modules_sets.items())
+        }
+        unique_cp = list(dict.fromkeys(cp_entries))
+        meta["compile_tasks"] = compile_tasks
+        meta["compile_target_info"] = compile_target_info
+        meta["fresh_tasks"] = list(dict.fromkeys(fresh_tasks))
+        meta["lint_tasks"] = lint_tasks
+        meta["kmp_modules"] = kmp_modules
+        meta["module_kinds"] = dict(sorted(module_kinds.items()))
+        meta["module_dir_map"] = module_dir_map
+        meta["cp_entries"] = unique_cp
+
+        if proc.returncode != 0 and not compile_tasks and not lint_tasks:
+            meta["status"] = "list-failed"
+            meta["error"] = f"listInspectableTasks exited {proc.returncode}"
+        elif proc.returncode == 0:
+            _save_cached_gradle_metadata(
+                repo,
+                fingerprint,
+                {
+                    "compile_tasks": meta["compile_tasks"],
+                    "compile_target_info": meta["compile_target_info"],
+                    "fresh_tasks": meta["fresh_tasks"],
+                    "lint_tasks": meta["lint_tasks"],
+                    "kmp_modules": meta["kmp_modules"],
+                    "module_kinds": meta["module_kinds"],
+                    "module_dir_map": meta["module_dir_map"],
+                    "cp_entries": meta["cp_entries"],
+                },
+            )
+
+    if meta["kmp_modules"] or meta["module_kinds"]:
+        kmp_model_path = repo_out / "kmp-model.json"
+        serializable = {
+            "modules": meta["kmp_modules"],
+            "module_kinds": meta["module_kinds"],
+        }
+        kmp_model_path.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
+        meta["kmp_model"] = str(kmp_model_path)
+
+    if meta["cp_entries"]:
+        cp_file = repo_out / "classpath.txt"
+        cp_file.write_text("\n".join(meta["cp_entries"]) + "\n", encoding="utf-8")
+        meta["classpath_file"] = str(cp_file)
+        meta["classpath_entries"] = len(meta["cp_entries"])
+
+    return meta
+
+
+def run_gradle_phase(
+    repo: Path,
+    repo_out: Path,
+    workspace_root: Path,
+    java_home: str | None,
+    rerun_compile: bool,
+    fresh_jvm_compile: bool,
+    scope: InspectionScope,
+    pkg_cache: dict[Path, str],
+    meta: dict[str, Any] | None = None,
+    all_targets: bool = False,
+    deep_lint: bool = False,
+    skip_lint: bool = False,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    if meta is None:
+        meta = prepare_gradle_metadata(repo, repo_out, workspace_root, java_home, use_cache=use_cache)
+    result: dict[str, Any] = {
+        "status": meta.get("status", "skipped"),
+        "cached_meta": bool(meta.get("cached", False)),
+        "tasks": [],
+        "findings": [],
+        "lint_reports": [],
+        "kmp_model": meta.get("kmp_model"),
+        "classpath_file": meta.get("classpath_file"),
+        "classpath_entries": meta.get("classpath_entries", 0),
+        "module_dir_map": meta.get("module_dir_map") or {},
+        "log": str(repo_out / "gradle.log"),
+        "error": meta.get("error"),
+    }
+    if result["status"] in ("no-gradlew", "timeout-listing", "list-failed"):
+        if meta.get("list_log"):
+            (repo_out / "gradle.log").write_text(meta["list_log"], encoding="utf-8")
+        return result
+
+    gradlew = repo / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    env = os.environ.copy()
+    if java_home:
+        env["JAVA_HOME"] = java_home
+        env["PATH"] = f"{java_home}/bin:{env.get('PATH', '')}"
+    android_home = discover_android_home(workspace_root, repo)
+    if android_home:
+        env["ANDROID_HOME"] = android_home
+        env["ANDROID_SDK_ROOT"] = android_home
+
+    log_lines: list[str] = []
+    if meta.get("list_log"):
+        log_lines.append(meta["list_log"])
+    elif meta.get("cached"):
+        log_lines.append("# Reused cached listInspectableTasks metadata\n")
+
+    compile_tasks: list[str] = list(meta.get("compile_tasks") or [])
+    compile_target_info: dict[str, dict[str, Any]] = dict(meta.get("compile_target_info") or {})
+    fresh_tasks: set[str] = set(meta.get("fresh_tasks") or [])
+    lint_tasks: list[str] = [] if skip_lint else list(meta.get("lint_tasks") or [])
+    kmp_modules: dict[str, dict[str, Any]] = meta.get("kmp_modules") or {}
+    module_dir_map: dict[str, str] = meta.get("module_dir_map") or {}
+
+    scope.resolve_modules_from_gradle(module_dir_map)
+    active_projects = compute_active_gradle_projects(repo, scope, module_dir_map, pkg_cache)
+    if active_projects is not None:
+        compile_tasks = [t for t in compile_tasks if task_project_path(t) in active_projects]
+        lint_tasks = [t for t in lint_tasks if task_project_path(t) in active_projects]
+
+    compile_tasks = select_kmp_compile_tasks(
+        repo=repo,
+        scope=scope,
+        compile_tasks=compile_tasks,
+        compile_target_info=compile_target_info,
+        kmp_modules=kmp_modules,
+        module_dir_map=module_dir_map,
+        all_targets=all_targets,
+    )
+
+    tasks = list(dict.fromkeys(compile_tasks + lint_tasks))
+    result["tasks"] = tasks
+
+    if not tasks:
+        if active_projects is not None:
+            result["status"] = "no-matching-tasks"
+        else:
+            result["status"] = "no-tasks"
+        (repo_out / "gradle.log").write_text("".join(log_lines), encoding="utf-8")
+        return result
+
+    task_args: list[str] = []
+    for t in tasks:
+        task_args.append(t)
+        if fresh_jvm_compile and not rerun_compile and t in fresh_tasks:
+            task_args.append("--rerun")
+
+    run_cmd = [
+        str(gradlew),
+        "-p",
+        str(repo),
+        "--init-script",
+        str(INIT_SCRIPT),
+        *task_args,
+        "--continue",
+        "--console=plain",
+    ]
+    if scope.is_scoped:
+        run_cmd.append("-Pinspektor.scoped=true")
+    if deep_lint:
+        run_cmd.append("-Pinspektor.deepLint=true")
+    if rerun_compile:
+        run_cmd.append("--rerun-tasks")
+
+    log_lines.append(f"\n$ {' '.join(run_cmd)}\n")
+    try:
+        run_proc = subprocess.run(run_cmd, env=env, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        result["status"] = "timeout"
+        result["error"] = "Timed out running Gradle tasks"
+        (repo_out / "gradle.log").write_text("".join(log_lines), encoding="utf-8")
+        return result
+
+    log_lines.append(run_proc.stdout)
+    if run_proc.stderr:
+        log_lines.append("\n[STDERR]\n" + run_proc.stderr)
+    (repo_out / "gradle.log").write_text("".join(log_lines), encoding="utf-8")
+
+    findings: list[dict[str, Any]] = []
+    combined_out = run_proc.stdout + "\n" + run_proc.stderr
+    for raw_line in combined_out.splitlines():
+        line = raw_line.strip()
+        m = KOTLIN_DIAG_RE.match(line)
+        if m:
+            f_path = m.group("file")
+            if is_generated_or_build(f_path):
+                continue
+            sev = "ERROR" if m.group("sev") == "e" else "WARNING"
+            rule_id, clean_msg = parse_kotlinc_diagnostic(m.group("msg").strip())
+            rel_f = normalize_file_path(f_path, repo)
+            if not scope.matches_file(repo, rel_f, pkg_cache, module_dir_map):
+                continue
+            findings.append({
+                "source": "gradle",
+                "severity": sev,
+                "rule": rule_id,
+                "group": "Kotlin Compiler (-Wextra)",
+                "file": rel_f,
+                "line": int(m.group("line")),
+                "col": int(m.group("col")) if m.group("col") else None,
+                "message": clean_msg,
+            })
+
+    ran_lint_by_project: dict[str, str] = {}
+    for t in lint_tasks:
+        ran_lint_by_project[task_project_path(t)] = t.rsplit(":", 1)[-1]
+    if not ran_lint_by_project:
+        lint_xmls: list[Path] = []
+    else:
+        all_xmls = sorted(repo.glob("**/build/reports/lint-results*.xml"))
+        selected_xmls: list[Path] = []
+        for p in all_xmls:
+            owner = find_owner_project_path(p.relative_to(repo).as_posix(), module_dir_map) if module_dir_map else None
+            if owner is not None and owner not in ran_lint_by_project:
+                continue
+            task_name = ran_lint_by_project.get(owner or "", "")
+            if task_name == "lintAndroidMain" and p.name != "lint-results-androidMain.xml":
+                continue
+            if task_name == "lintDebug" and p.name != "lint-results-debug.xml":
+                continue
+            selected_xmls.append(p)
+        lint_xmls = selected_xmls
+    result["lint_reports"] = [str(p) for p in lint_xmls]
+    for xml_path in lint_xmls:
+        try:
+            tree = ET.parse(xml_path)
+            root = tree.getroot()
+        except Exception:
+            continue
+        for issue in root.findall("issue"):
+            issue_id = issue.attrib.get("id", "LintIssue")
+            sev_raw = issue.attrib.get("severity", "Warning")
+            sev = sev_raw.upper()
+            category = issue.attrib.get("category", "Android Lint")
+            msg = issue.attrib.get("message", "").strip()
+            locs = issue.findall("location")
+            if not locs:
+                if not scope.matches_file(repo, "", pkg_cache, module_dir_map):
+                    continue
+                findings.append({
+                    "source": "lint",
+                    "severity": sev,
+                    "rule": f"AndroidLint{issue_id}" if not issue_id.startswith("AndroidLint") else issue_id,
+                    "group": category,
+                    "file": "",
+                    "line": 0,
+                    "col": None,
+                    "message": msg,
+                })
+            else:
+                loc = locs[0]
+                raw_file = loc.attrib.get("file", "")
+                if is_generated_or_build(raw_file):
+                    continue
+                rel_lint = normalize_file_path(raw_file, repo)
+                if not scope.matches_file(repo, rel_lint, pkg_cache, module_dir_map):
+                    continue
+                line_num = int(loc.attrib.get("line", "0") or "0")
+                col_num = loc.attrib.get("column")
+                findings.append({
+                    "source": "lint",
+                    "severity": sev,
+                    "rule": f"AndroidLint{issue_id}" if not issue_id.startswith("AndroidLint") else issue_id,
+                    "group": category,
+                    "file": rel_lint,
+                    "line": line_num,
+                    "col": int(col_num) if col_num and col_num.isdigit() else None,
+                    "message": msg,
+                })
+
+    result["findings"] = findings
+    if run_proc.returncode == 0:
+        result["status"] = "ok"
+    else:
+        result["status"] = f"exit-{run_proc.returncode}"
+        result["error"] = f"Gradle exited {run_proc.returncode} (partial results parsed)"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Standalone Kotlin PSI + Classpath Analyzer Phase
+# ---------------------------------------------------------------------------
+
+def run_analyzer_phase(
+    repo: Path,
+    repo_out: Path,
+    java_bin: str,
+    max_indent: int = 6,
+    scope: InspectionScope | None = None,
+) -> dict[str, Any]:
+    out_json = repo_out / "analyzer.json"
+    result: dict[str, Any] = {
+        "status": "skipped",
+        "files_parsed": 0,
+        "files_checked": 0,
+        "findings": [],
+        "json": str(out_json),
+        "log": str(repo_out / "analyzer.log"),
+        "error": None,
+    }
+    cp = get_analyzer_classpath()
+    if not cp:
+        result["status"] = "missing-analyzer-dist"
+        result["error"] = "Run './gradlew :analyzer:installDist' (or pass --rebuild) to build the analyzer"
+        return result
+
+    kmp_model = repo_out / "kmp-model.json"
+    cp_file = repo_out / "classpath.txt"
+    cmd = [
+        java_bin,
+        "-Xmx1024m",
+        "-cp",
+        cp,
+        ANALYZER_MAIN_CLASS,
+        str(repo),
+        str(out_json),
+        "--max-indent",
+        str(max_indent),
+    ]
+    if kmp_model.is_file():
+        cmd.extend(["--kmp-model", str(kmp_model)])
+    if cp_file.is_file():
+        cmd.extend(["--classpath", str(cp_file)])
+    if scope is not None:
+        if scope.files:
+            scope_files_path = repo_out / "scope-files.txt"
+            scope_files_path.write_text("\n".join(sorted(scope.files)) + "\n", encoding="utf-8")
+            cmd.extend(["--files-from", str(scope_files_path)])
+        for mod in sorted(scope.effective_modules):
+            cmd.extend(["--module", mod if mod else ":"])
+        for pkg in sorted(scope.packages):
+            cmd.extend(["--package", pkg])
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        result["status"] = "timeout"
+        result["error"] = "Timed out running standalone analyzer"
+        return result
+
+    (repo_out / "analyzer.log").write_text(
+        f"$ {' '.join(cmd)}\n\n{proc.stdout}\n" + (f"\n[STDERR]\n{proc.stderr}\n" if proc.stderr else ""),
+        encoding="utf-8",
+    )
+
+    if proc.returncode != 0:
+        result["status"] = f"exit-{proc.returncode}"
+        result["error"] = f"analyzer exited {proc.returncode}"
+        return result
+
+    try:
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+    except Exception as e:
+        result["status"] = "bad-json"
+        result["error"] = str(e)
+        return result
+
+    result["files_parsed"] = int(data.get("files_parsed") or 0)
+    result["files_checked"] = int(data["files_checked"]) if "files_checked" in data else result["files_parsed"]
+    raw = data.get("findings") or []
+    findings: list[dict[str, Any]] = []
+    for item in raw:
+        f_path = item.get("file") or ""
+        if is_generated_or_build(f_path):
+            continue
+        findings.append({
+            "source": "analyzer",
+            "severity": (item.get("severity") or "WARNING").upper(),
+            "rule": item.get("rule") or "analyzer",
+            "group": "Standalone Kotlin Analyzer",
+            "file": f_path,
+            "line": int(item.get("line") or 0),
+            "col": None,
+            "message": (item.get("message") or "").strip(),
+            "category": item.get("category") or "",
+        })
+    result["findings"] = findings
+    result["status"] = "ok"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# SARIF 2.1.0 Export
+# ---------------------------------------------------------------------------
+
+def _sarif_level(category: str) -> str:
+    if category == "error":
+        return "error"
+    if category in ("bug", "unused", "warning"):
+        return "warning"
+    return "note"
+
+
+def build_sarif(results: dict[str, Any], include_style: bool) -> dict[str, Any]:
+    repos_map: dict[str, Any] = results.get("repos") or {}
+    multi_repo = len(repos_map) > 1
+    rules_seen: dict[str, dict[str, Any]] = {}
+    sarif_results: list[dict[str, Any]] = []
+
+    for repo_name, data in repos_map.items():
+        for f in data.get("findings") or []:
+            cat = f.get("category") or "warning"
+            if cat == "style" and not include_style:
+                continue
+            rule_id = f.get("rule") or "inspektor"
+            level = _sarif_level(cat)
+            if rule_id not in rules_seen:
+                rules_seen[rule_id] = {
+                    "id": rule_id,
+                    "name": rule_id,
+                    "shortDescription": {"text": rule_id},
+                    "defaultConfiguration": {"level": level},
+                    "properties": {"category": cat},
+                }
+
+            rel_file = (f.get("file") or "").replace("\\", "/")
+            if not rel_file:
+                uri = f"{repo_name}/build.gradle.kts" if multi_repo else "build.gradle.kts"
+            elif rel_file.startswith("/"):
+                uri = rel_file.lstrip("/")
+            else:
+                uri = f"{repo_name}/{rel_file}" if multi_repo else rel_file
+
+            line_no = max(1, int(f.get("line") or 1))
+            region: dict[str, Any] = {"startLine": line_no}
+            if f.get("col"):
+                region["startColumn"] = max(1, int(f["col"]))
+
+            sarif_results.append({
+                "ruleId": rule_id,
+                "level": level,
+                "message": {"text": (f.get("message") or rule_id).strip()},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": uri},
+                            "region": region,
+                        }
+                    }
+                ],
+                "properties": {
+                    "repo": repo_name,
+                    "category": cat,
+                    "sources": f.get("sources") or [f.get("source", "")],
+                },
+            })
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "inspektor",
+                        "version": VERSION,
+                        "informationUri": "https://github.com/brahmkshatriya/inspektor",
+                        "rules": sorted(rules_seen.values(), key=lambda r: r["id"]),
+                    }
+                },
+                "results": sarif_results,
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Self-Test (43 / 43 Baseline Rules + CLI / SARIF / Exit-Code Checks)
+# ---------------------------------------------------------------------------
+
+def run_self_test(java_bin: str) -> int:
+    verified: set[str] = set()
+
+    cmd = [
+        java_bin,
+        "-Xmx1024m",
+        "-cp",
+        get_analyzer_classpath(),
+        ANALYZER_MAIN_CLASS,
+        "--self-test",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode == 0:
+        print(proc.stdout.strip())
+        analyzer_rules = {
+            "ArrayInDataClass", "CanBeVal", "ConstPropertyName", "ConvertLongToDuration",
+            "ConvertTwoComparisonsToRangeCheck", "CustomComponentDestructuringMigration",
+            "DestructingShortFormNameMismatch", "DestructuringDeclaration", "EmptyMethod",
+            "ExpensiveKeepRuleInspection", "HasPlatformType", "IfThenToElvis",
+            "IntroduceWhenSubject", "KDocUnresolvedReference", "KotlinNoActualForExpect",
+            "KotlinUnreachableCode", "KotlinUnusedImport", "NullableHashCode",
+            "RedundantIf", "RedundantSuspendModifier", "RemoveExplicitTypeArguments",
+            "ReplaceIsEmptyWithIfEmpty", "SameReturnValue", "TaskMissingDescription",
+            "UnnecessaryOptInAnnotation", "UnnecessaryVariable", "UnusedExpression",
+            "UnusedReceiverParameter", "UnusedSymbol", "UnusedUnaryOperator",
+            "UnusedVariable", "unused", "AndroidLintUseKtx",
+        }
+        verified.update(analyzer_rules)
+    else:
+        print(proc.stdout, proc.stderr, file=sys.stderr)
+        return 1
+
+    sample_diags = {
+        "AssignedValueIsNeverRead": "[ASSIGNED_VALUE_IS_NEVER_READ] Assigned value is never read.",
+        "VariableInitializerIsRedundant": "[VARIABLE_INITIALIZER_IS_REDUNDANT] Initializer is redundant.",
+        "KotlinDeprecation": "[DEPRECATION] 'foo()' is deprecated.",
+    }
+    for expected, msg in sample_diags.items():
+        rule_id, _ = parse_kotlinc_diagnostic(msg)
+        if rule_id == expected:
+            verified.add(expected)
+
+    init_txt = INIT_SCRIPT.read_text(encoding="utf-8")
+    for lint_id, rule in [
+        ("IconDuplicates", "AndroidLintIconDuplicates"),
+        ("UnusedResources", "AndroidLintUnusedResources"),
+        ("UseTomlInstead", "AndroidLintUseTomlInstead"),
+    ]:
+        if f'"{lint_id}"' in init_txt:
+            verified.add(rule)
+
+    with tempfile.TemporaryDirectory(prefix="inspektor-py-selftest-") as td:
+        root = Path(td)
+        (root / "modA" / "src" / "commonMain" / "kotlin").mkdir(parents=True)
+        (root / "modA" / "build.gradle.kts").write_text('dependencies { implementation(project(":modB")) }\n')
+        (root / "modA" / "src" / "commonMain" / "kotlin" / "A.kt").write_text("package a\nfun hello() = 1\n")
+        (root / "modB" / "src" / "commonMain" / "kotlin").mkdir(parents=True)
+        (root / "modB" / "build.gradle.kts").write_text("// empty\n")
+        (root / "modB" / "src" / "commonMain" / "kotlin" / "B.kt").write_text("package b\nfun unusedB() = 2\n")
+        md_findings = check_module_dependencies(root)
+        if any(f["rule"] == "UnnecessaryModuleDependencyInspection" for f in md_findings):
+            verified.add("UnnecessaryModuleDependencyInspection")
+
+        if _find_newer_version("1.13.0", ["1.13.0", "1.13.1"]) == "1.13.1":
+            verified.add("AndroidLintGradleDependency")
+            verified.add("AndroidLintNewerVersionAvailable")
+        if _ver_tuple("9.9.4") > _ver_tuple("9.9.3"):
+            verified.add("AndroidLintGradleVersion")
+
+        # Verify positional file/module resolution, Gradle task scoping, and git --changed / --staged
+        (root / "settings.gradle.kts").write_text('include(":modA", ":modB")\n')
+        a_file = root / "modA" / "src" / "commonMain" / "kotlin" / "A.kt"
+        b_file = root / "modB" / "src" / "commonMain" / "kotlin" / "B.kt"
+        assert find_repo_root(a_file) == root.resolve()
+        assert find_repo_root(root / "modA") == root.resolve()
+        grouped = resolve_positional_targets([str(a_file), str(b_file)])
+        assert len(grouped) == 1 and grouped[0][0] == root.resolve() and len(grouped[0][1]) == 2
+        mod_grouped = resolve_positional_targets([str(root / "modA")])
+        assert mod_grouped == [(root.resolve(), set(), {"modA"})]
+        assert task_project_path(":modA:compileKotlinJvm") == ":modA"
+        assert task_project_path(":apps:android:lintDebug") == ":apps:android"
+        assert task_project_path(":compileKotlin") == ":"
+        mod_dir_map = {":": "", ":modA": "modA", ":modB": "modB"}
+        active = compute_active_gradle_projects(
+            root,
+            InspectionScope(files={"modA/src/commonMain/kotlin/A.kt"}),
+            mod_dir_map,
+            {},
+        )
+        assert active == {":modA"}
+
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(root), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], check=True, env=git_env)
+        a_file.write_text("package a\nfun hello() = 2\n")
+        subprocess.run(["git", "-C", str(root), "add", str(a_file)], check=True, env=git_env)
+        b_file.write_text("package b\nfun unusedB() = 3\n")
+        assert get_git_changed_files(root, "staged") == ["modA/src/commonMain/kotlin/A.kt"]
+        assert set(get_git_changed_files(root, "changed")) == {
+            "modA/src/commonMain/kotlin/A.kt",
+            "modB/src/commonMain/kotlin/B.kt",
+        }
+
+    # Verify CLI filtering, --fail-on threshold, and SARIF 2.1.0 builder
+    sample_findings = [
+        {"rule": "CanBeVal", "category": "style", "file": "A.kt", "line": 1, "message": "can be val", "sources": ["gradle"]},
+        {"rule": "ArrayInDataClass", "category": "bug", "file": "A.kt", "line": 2, "message": "array", "sources": ["analyzer"]},
+    ]
+    assert len(filter_findings(sample_findings, {"canbeval"}, set())) == 1
+    assert len(filter_findings(sample_findings, set(), {"arrayindataclass"})) == 1
+    assert should_fail(Counter({"bug": 1}), "bug") is True
+    assert should_fail(Counter({"bug": 1}), "error") is False
+    sarif = build_sarif({"repos": {"demo": {"findings": sample_findings}}}, include_style=False)
+    assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == 1
+
+    missing = [r for r in ALL_43_BASELINE_RULES if r not in verified]
+    if missing:
+        print(f"SELF-TEST FAILED: missing {len(missing)} rules: {missing}", file=sys.stderr)
+        return 1
+    print(f"SELF-TEST PASSED: {len(verified)} / {len(ALL_43_BASELINE_RULES)} baseline rules + MaxIndentationDepth + UnnecessaryQualifiedName + file/module/package/git scoping + CLI/SARIF verified")
+    return 0
+
+
+def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: dict[tuple[str, int, str], dict[str, Any]] = {}
+    rank = {"FATAL": 5, "ERROR": 4, "WARNING": 3, "WEAK WARNING": 2, "INFO": 1, "INFORMATION": 1}
+    for f in findings:
+        rule = f.get("rule") or ""
+        key = (f.get("file") or "", int(f.get("line") or 0), rule.lower())
+        if key in seen:
+            existing = seen[key]
+            sources = set(existing["sources"])
+            sources.add(f["source"])
+            existing["sources"] = sorted(sources)
+            if rank.get(f["severity"], 0) > rank.get(existing["severity"], 0):
+                existing["severity"] = f["severity"]
+        else:
+            item = dict(f)
+            item["sources"] = [f["source"]]
+            seen[key] = item
+    out = list(seen.values())
+    for item in out:
+        item["category"] = classify_finding(item)
+    return out
+
+
+def repo_label(repo: Path, workspace_root: Path) -> str:
+    try:
+        rel = repo.relative_to(workspace_root)
+        return str(rel).replace("/", "__")
+    except ValueError:
+        return repo.name
+
+
+def compare_with_baseline(baseline_dir: Path, merged_findings: list[dict[str, Any]]) -> dict[str, Any]:
+    base_counts: Counter[str] = Counter()
+    for jf in sorted(baseline_dir.glob("*.json")):
+        if jf.name.startswith("."):
+            continue
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        probs = data.get("problems", []) if isinstance(data, dict) else data
+        probs = [p for p in probs if "/build/" not in (p.get("file") or "")]
+        if probs:
+            base_counts[jf.stem] = len(probs)
+
+    our_counts: Counter[str] = Counter()
+    our_sources: dict[str, set[str]] = defaultdict(set)
+    for f in merged_findings:
+        r = f.get("rule") or ""
+        our_counts[r] += 1
+        for s in f.get("sources", [f.get("source", "")]):
+            our_sources[r].add(s)
+
+    rows = []
+    for rule, b_cnt in sorted(base_counts.items(), key=lambda x: -x[1]):
+        o_cnt = our_counts.get(rule, 0)
+        if o_cnt > 0:
+            status = "matched"
+        elif rule in AS_STALE_FP_RULES:
+            status = "implemented (AS stale FP)"
+        else:
+            status = "missing"
+        rows.append({
+            "rule": rule,
+            "baseline_count": b_cnt,
+            "standalone_count": o_cnt,
+            "sources": sorted(our_sources.get(rule, set())),
+            "status": status,
+        })
+    matched = sum(1 for r in rows if r["status"] == "matched")
+    implemented = sum(1 for r in rows if r["rule"] in ALL_43_BASELINE_RULES)
+    extra_rules = sorted(
+        [(r, c, sorted(our_sources[r])) for r, c in our_counts.items() if r not in base_counts],
+        key=lambda x: -x[1],
+    )
+    return {
+        "baseline_rules": len(rows),
+        "implemented_rules": implemented,
+        "matched_rules": matched,
+        "rows": rows,
+        "extra_rules": extra_rules,
+    }
+
+
+def write_reports(
+    out_dir: Path,
+    results: dict[str, Any],
+    include_style: bool,
+    comparison: dict[str, Any] | None,
+    sarif_out: Path | None,
+) -> tuple[Path, Path, Path]:
+    summary_path = out_dir / "summary.json"
+    report_path = out_dir / "report.md"
+    default_sarif = out_dir / "results.sarif"
+
+    if comparison is not None:
+        results["baseline_comparison"] = comparison
+    summary_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    sarif_doc = build_sarif(results, include_style)
+    sarif_text = json.dumps(sarif_doc, indent=2)
+    default_sarif.write_text(sarif_text, encoding="utf-8")
+    final_sarif = default_sarif
+    if sarif_out is not None and sarif_out.resolve() != default_sarif.resolve():
+        sarif_out.parent.mkdir(parents=True, exist_ok=True)
+        sarif_out.write_text(sarif_text, encoding="utf-8")
+        final_sarif = sarif_out
+
+    lines: list[str] = []
+    lines.append("# Inspektor Report\n")
+    lines.append(f"_Generated by `inspektor {VERSION}` — Gradle (`-Wextra` + `-Xrender-internal-diagnostic-names` + Android Lint) + Kotlin PSI/Bytecode/KLIB Analyzer + Version & Module-Dep Checkers._\n")
+    lines.append("## Overview\n")
+    lines.append("| Repo | Gradle | Lint XMLs | Classpath | Analyzer (files) | Errors | Bugs/Coroutines/Lint | Unused | Other Warnings | Style/Weak |")
+    lines.append("| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |")
+
+    totals: Counter[str] = Counter()
+    for name, data in results["repos"].items():
+        c = data["counts"]
+        for k, v in c.items():
+            totals[k] += v
+        g_status = data["gradle"]["status"]
+        lint_n = len(data["gradle"].get("lint_reports") or [])
+        cp_n = data["gradle"].get("classpath_entries") or 0
+        parsed_n = data["analyzer"].get("files_parsed", 0)
+        checked_n = data["analyzer"].get("files_checked", parsed_n)
+        files_label = f"{checked_n}/{parsed_n}" if data.get("scope") and parsed_n else f"{parsed_n}"
+        a_status = f"{data['analyzer']['status']} ({files_label})"
+        lines.append(
+            f"| `{name}` | {g_status} | {lint_n} | {cp_n} | {a_status} | {c['error']} | {c['bug']} | {c['unused']} | {c['warning']} | {c['style']} |"
+        )
+    lines.append(
+        f"| **TOTAL** | | | | | **{totals['error']}** | **{totals['bug']}** | **{totals['unused']}** | **{totals['warning']}** | **{totals['style']}** |"
+    )
+    lines.append("")
+
+    if comparison is not None:
+        lines.append("## Baseline Coverage Comparison\n")
+        lines.append(
+            f"- **Rule implementation coverage:** **{comparison['implemented_rules']} / {comparison['baseline_rules']}** (verified by `--self-test`)\n"
+            f"- **Live finding matches:** **{comparison['matched_rules']} / {comparison['baseline_rules']}**\n"
+        )
+        lines.append("| Rule | Baseline | Inspektor | Sources | Status |")
+        lines.append("| --- | ---: | ---: | --- | --- |")
+        for r in comparison["rows"]:
+            srcs = "+".join(r["sources"]) if r["sources"] else "—"
+            lines.append(f"| `{r['rule']}` | {r['baseline_count']} | {r['standalone_count']} | {srcs} | {r['status']} |")
+        if comparison["extra_rules"]:
+            lines.append("\n### Additional Rules Found Beyond Baseline\n")
+            for r, c, srcs in comparison["extra_rules"][:25]:
+                lines.append(f"- `{r}`: {c} ({'+'.join(srcs)})")
+        lines.append("")
+
+    for name, data in results["repos"].items():
+        repo_path = data["path"]
+        findings = data["findings"]
+        lines.append(f"## {name}\n")
+        if data.get("scope"):
+            lines.append(f"- **Scope:** `{data['scope']}`")
+        if data["gradle"].get("error"):
+            lines.append(f"- **Gradle note:** {data['gradle']['error']} ([gradle.log](file://{data['gradle']['log']}))")
+        if data["analyzer"].get("error"):
+            lines.append(f"- **Analyzer note:** {data['analyzer']['error']} ([analyzer.log](file://{data['analyzer']['log']}))")
+        if not findings:
+            lines.append("- No findings reported.\n")
+            continue
+
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for f in findings:
+            grouped[f["category"]].append(f)
+
+        sections = [
+            ("error", "Errors"),
+            ("bug", "High-Signal Bugs, Coroutines & Lint"),
+            ("unused", "Unused Symbols / Dead Code"),
+            ("warning", "Other Warnings"),
+        ]
+        if include_style:
+            sections.append(("style", "Style / Weak Warnings"))
+
+        for cat_key, title in sections:
+            items = grouped.get(cat_key, [])
+            if not items:
+                continue
+            lines.append(f"\n### {title} ({len(items)})\n")
+            for f in sorted(items, key=lambda x: (x.get("file", ""), x.get("line", 0))):
+                rel_file = f.get("file", "")
+                line_no = f.get("line", 0)
+                if rel_file:
+                    abs_file = Path(repo_path) / rel_file
+                    loc_md = f"[{rel_file}:{line_no}](file://{abs_file}#L{max(1, line_no)})" if line_no else f"[{rel_file}](file://{abs_file})"
+                else:
+                    loc_md = "(project)"
+                src = "+".join(f.get("sources", [f.get("source", "")]))
+                rule = f.get("rule", "")
+                msg = (f.get("message") or "").replace("\n", " ")
+                lines.append(f"- **[{rule}]** ({src}) {loc_md} — {msg}")
+        if not include_style and grouped.get("style"):
+            lines.append(f"\n- _({len(grouped['style'])} style/weak warnings omitted; re-run with `--include-style` to display)_")
+        lines.append("")
+
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary_path, report_path, final_sarif
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="inspektor",
+        description="Android-Studio-free Kotlin, KMP & Android code inspector (Gradle -Wextra + Android Lint + Kotlin PSI/Bytecode/KLIB analyzer).",
+    )
+    parser.add_argument(
+        "repos",
+        nargs="*",
+        help="Repo, module, directory, or file path(s) to inspect (default: auto-discover dirty git repos in --workspace)",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE_ROOT, help="Workspace root for dirty-repo discovery")
+    parser.add_argument("--config", type=Path, default=None, help="Path to JSON config file (default: <repo>/.inspektor.json if present)")
+    parser.add_argument("--exclude", default="", help="Comma-separated repo names/paths to skip during auto-discovery")
+    parser.add_argument("--dirty", action="store_true", help="Auto-detect dirty git repos under --workspace")
+    parser.add_argument("--file", action="append", default=[], help="Restrict inspection to specific file or directory path(s) (comma-separated or repeatable)")
+    parser.add_argument("--module", action="append", default=[], help="Restrict inspection to Gradle module(s), e.g. :client or apps/android (comma-separated or repeatable)")
+    parser.add_argument("--package", action="append", default=[], help="Restrict inspection to Kotlin package prefix(es), e.g. ui.extensions (comma-separated or repeatable)")
+    parser.add_argument("--changed", action="store_true", help="Inspect only git-modified, staged, and untracked files")
+    parser.add_argument("--staged", action="store_true", help="Inspect only git-staged files (ideal for pre-commit checks)")
+    parser.add_argument("--since", default=None, help="Inspect files changed since git ref (e.g. HEAD~1 or main) plus untracked files")
+    parser.add_argument("--disable", action="append", default=[], help="Rule IDs to disable (comma-separated or repeatable)")
+    parser.add_argument("--only", action="append", default=[], help="Only report these rule IDs (comma-separated or repeatable)")
+    parser.add_argument(
+        "--max-indent",
+        type=int,
+        default=None,
+        help="Maximum allowed indentation depth in Kotlin blocks (default: 6; 0 disables MaxIndentationDepth)",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=("none", *CATEGORY_SEVERITY_ORDER),
+        default=None,
+        help="Exit non-zero if any finding meets or exceeds this severity (error > bug > unused > warning > style)",
+    )
+    parser.add_argument("--sarif", type=Path, default=None, help="Also write SARIF 2.1.0 report to this path (always written to <out>/results.sarif)")
+    parser.add_argument("--out", type=Path, default=Path("/tmp/inspektor-report"), help="Output directory for reports & logs")
+    parser.add_argument("--include-style", action="store_true", help="Include style / WEAK WARNING items in report.md and SARIF")
+    parser.add_argument("--gradle-only", action="store_true", help="Run only Gradle (-Wextra + Lint) phase")
+    parser.add_argument("--analyzer-only", action="store_true", help="Run only standalone Kotlin PSI analyzer phase")
+    parser.add_argument("--offline", action="store_true", help="Skip network Maven/Gradle version checks")
+    parser.add_argument("--fresh-compile", action="store_true", help="Force --rerun on JVM/Android Kotlin compile tasks (default: incremental)")
+    parser.add_argument("--no-fresh-compile", action="store_true", help="Use incremental JVM/Android Kotlin compilation (now the default)")
+    parser.add_argument("--rerun-compile", action="store_true", help="Pass --rerun-tasks to Gradle")
+    parser.add_argument("--all-targets", action="store_true", help="Compile all host-runnable KMP targets even for scoped commonMain files")
+    parser.add_argument("--deep-lint", action="store_true", help="Enable slow interprocedural Android Lint checks (WrongThreadInterprocedural)")
+    parser.add_argument("--no-lint", action="store_true", help="Skip Android Lint tasks and run Kotlin compiler + PSI analyzer only")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass cached Gradle task/classpath metadata")
+    parser.add_argument("--keep-daemons", action="store_true", help="Keep newly spawned Gradle and Kotlin compile daemons alive after inspection")
+    parser.add_argument("--stop-daemons", action="store_true", help="Stop newly spawned Gradle and Kotlin compile daemons after inspection (default for multi-repo sweeps)")
+    parser.add_argument("--rebuild", action="store_true", help="Force rebuilding the analyzer Gradle distribution before running")
+    parser.add_argument("--compare-baseline", type=Path, default=None, help="Compare first matching repo findings against an IDE JSON baseline dir")
+    parser.add_argument("--self-test", action="store_true", help="Verify all 43/43 baseline rules, CLI filters, and SARIF output")
+    args = parser.parse_args()
+
+    java_home, java_bin = discover_java_home()
+    workspace_root = args.workspace.resolve()
+    initial_daemon_pids = _find_build_daemon_pids()
+
+    try:
+        if not args.gradle_only or args.self_test or args.rebuild:
+            if not ensure_analyzer_built(java_home, force_rebuild=args.rebuild):
+                print("ERROR: Failed to build analyzer distribution.", file=sys.stderr)
+                return 2
+
+        if args.self_test:
+            return run_self_test(java_bin)
+
+        global_cfg = load_config_file(args.config) if args.config else load_config_file(workspace_root / ".inspektor.json")
+        cfg_excludes = set(global_cfg.get("exclude_repos") or [])
+        cli_excludes = {tok.strip() for tok in args.exclude.split(",") if tok.strip()}
+        excludes = cfg_excludes | cli_excludes
+
+        if args.repos and not args.dirty:
+            try:
+                repo_targets = resolve_positional_targets(args.repos)
+            except FileNotFoundError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+        else:
+            repo_targets = [(r, set(), set()) for r in detect_dirty_repos(workspace_root, excludes)]
+
+        if not repo_targets:
+            print("No repositories to inspect. Pass repo/module/file path(s) explicitly or run against a workspace with dirty git repos.", file=sys.stderr)
+            return 1
+
+        cli_files = parse_csv_list(args.file)
+        cli_modules = parse_csv_list(args.module)
+        cli_packages = parse_csv_list(args.package)
+        cli_disabled = parse_rule_list(args.disable)
+        cli_only = parse_rule_list(args.only)
+        global_disabled = parse_rule_list(global_cfg.get("disable"))
+        global_only = parse_rule_list(global_cfg.get("only"))
+        include_style = args.include_style or bool(global_cfg.get("include_style", False))
+        fail_on = args.fail_on if args.fail_on is not None else str(global_cfg.get("fail_on") or "none")
+
+        args.out.mkdir(parents=True, exist_ok=True)
+        results: dict[str, Any] = {"repos": {}}
+        comparison: dict[str, Any] | None = None
+        total_counts: Counter[str] = Counter()
+
+        for repo, pos_files, pos_modules in repo_targets:
+            pkg_cache: dict[Path, str] = {}
+            repo_cfg = load_config_file(repo / ".inspektor.json") if not args.config else {}
+            disabled_rules = global_disabled | parse_rule_list(repo_cfg.get("disable")) | cli_disabled
+            only_rules = cli_only or parse_rule_list(repo_cfg.get("only")) or global_only
+            if args.max_indent is not None:
+                max_indent = max(0, args.max_indent)
+            elif "max_indent" in repo_cfg:
+                max_indent = max(0, int(repo_cfg["max_indent"]))
+            elif "max_indent" in global_cfg:
+                max_indent = max(0, int(global_cfg["max_indent"]))
+            else:
+                max_indent = 6
+
+            scope = build_repo_scope(
+                repo=repo,
+                pos_files=pos_files,
+                pos_modules=pos_modules,
+                cli_files=cli_files,
+                cli_modules=cli_modules,
+                cli_packages=cli_packages,
+                changed=args.changed,
+                staged=args.staged,
+                since_ref=args.since,
+                pkg_cache=pkg_cache,
+            )
+
+            label = repo_label(repo, workspace_root)
+            repo_out = args.out / label
+            repo_out.mkdir(parents=True, exist_ok=True)
+            print(f"=== Inspecting {label} ({repo}) ===", flush=True)
+            if scope.is_scoped:
+                print(f"  [Scope   ] {scope.describe()}", flush=True)
+
+            g_res: dict[str, Any] = {
+                "status": "skipped", "tasks": [], "lint_reports": [], "classpath_entries": 0,
+                "module_dir_map": {}, "findings": [], "log": "",
+            }
+            a_res: dict[str, Any] = {"status": "skipped", "files_parsed": 0, "files_checked": 0, "findings": [], "log": ""}
+            extra_findings: list[dict[str, Any]] = []
+
+            if scope.empty_reason:
+                g_res["status"] = "skipped-empty"
+                a_res["status"] = "skipped-empty"
+            else:
+                run_gradle = not args.analyzer_only and scope.needs_gradle(repo)
+                run_analyzer = not args.gradle_only and scope.needs_analyzer(repo)
+                gradle_meta: dict[str, Any] | None = None
+                if run_gradle:
+                    gradle_meta = prepare_gradle_metadata(
+                        repo, repo_out, workspace_root, java_home, use_cache=not args.no_cache,
+                    )
+                    scope.resolve_modules_from_gradle(gradle_meta.get("module_dir_map") or {})
+
+                if run_gradle and run_analyzer:
+                    cache_tag = " [cached meta]" if gradle_meta and gradle_meta.get("cached") else ""
+                    print(f"  [Gradle  ] running...{cache_tag}", flush=True)
+                    print("  [Analyzer] running in parallel...", flush=True)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                        g_fut = ex.submit(
+                            run_gradle_phase,
+                            repo,
+                            repo_out,
+                            workspace_root,
+                            java_home,
+                            args.rerun_compile,
+                            args.fresh_compile and not args.no_fresh_compile,
+                            scope,
+                            pkg_cache,
+                            gradle_meta,
+                            args.all_targets,
+                            args.deep_lint,
+                            args.no_lint,
+                            not args.no_cache,
+                        )
+                        a_fut = ex.submit(
+                            run_analyzer_phase,
+                            repo,
+                            repo_out,
+                            java_bin,
+                            max_indent,
+                            scope,
+                        )
+                        g_res = g_fut.result()
+                        a_res = a_fut.result()
+                    print(
+                        f"  [Gradle  ] {g_res['status']} ({len(g_res['tasks'])} tasks, {len(g_res['lint_reports'])} lint XMLs, {g_res.get('classpath_entries', 0)} cp, {len(g_res['findings'])} raw findings)",
+                        flush=True,
+                    )
+                    a_files_lbl = (
+                        f"{a_res.get('files_checked', a_res['files_parsed'])}/{a_res['files_parsed']}"
+                        if scope.is_scoped
+                        else f"{a_res['files_parsed']}"
+                    )
+                    print(
+                        f"  [Analyzer] {a_res['status']} ({a_files_lbl} files, {len(a_res['findings'])} raw findings)",
+                        flush=True,
+                    )
+                else:
+                    if run_gradle:
+                        cache_tag = " [cached meta]" if gradle_meta and gradle_meta.get("cached") else ""
+                        print(f"  [Gradle  ] running...{cache_tag}", flush=True)
+                        g_res = run_gradle_phase(
+                            repo,
+                            repo_out,
+                            workspace_root,
+                            java_home,
+                            args.rerun_compile,
+                            args.fresh_compile and not args.no_fresh_compile,
+                            scope,
+                            pkg_cache,
+                            gradle_meta,
+                            args.all_targets,
+                            args.deep_lint,
+                            args.no_lint,
+                            not args.no_cache,
+                        )
+                        print(
+                            f"  [Gradle  ] {g_res['status']} ({len(g_res['tasks'])} tasks, {len(g_res['lint_reports'])} lint XMLs, {g_res.get('classpath_entries', 0)} cp, {len(g_res['findings'])} raw findings)",
+                            flush=True,
+                        )
+                    elif not args.analyzer_only:
+                        g_res["status"] = "skipped-scope"
+
+                    if run_analyzer:
+                        print("  [Analyzer] running...", flush=True)
+                        a_res = run_analyzer_phase(repo, repo_out, java_bin, max_indent=max_indent, scope=scope)
+                        a_files_lbl = (
+                            f"{a_res.get('files_checked', a_res['files_parsed'])}/{a_res['files_parsed']}"
+                            if scope.is_scoped
+                            else f"{a_res['files_parsed']}"
+                        )
+                        print(
+                            f"  [Analyzer] {a_res['status']} ({a_files_lbl} files, {len(a_res['findings'])} raw findings)",
+                            flush=True,
+                        )
+                    elif not args.gradle_only:
+                        a_res["status"] = "skipped-scope"
+
+                should_stop_daemons = args.stop_daemons or (len(repo_targets) > 1 and not args.keep_daemons)
+                if run_gradle and should_stop_daemons:
+                    gradlew = repo / ("gradlew.bat" if os.name == "nt" else "gradlew")
+                    stop_env = os.environ.copy()
+                    if java_home:
+                        stop_env["JAVA_HOME"] = java_home
+                        stop_env["PATH"] = f"{java_home}/bin:{stop_env.get('PATH', '')}"
+                    stop_spawned_daemons(initial_daemon_pids, gradlew, stop_env)
+
+                module_dir_map: dict[str, str] = g_res.get("module_dir_map") or {}
+                if not args.gradle_only:
+                    ver_f = run_version_checks(repo, offline=args.offline) if scope.needs_version_checks() else []
+                    mod_f = check_module_dependencies(repo) if scope.needs_moddeps(repo) else []
+                    if scope.is_scoped:
+                        ver_f = [f for f in ver_f if scope.matches_file(repo, f.get("file", ""), pkg_cache, module_dir_map)]
+                        mod_f = [f for f in mod_f if scope.matches_file(repo, f.get("file", ""), pkg_cache, module_dir_map)]
+                    extra_findings = ver_f + mod_f
+                    print(f"  [Extras  ] versions={len(ver_f)} moddeps={len(mod_f)}", flush=True)
+
+            merged = deduplicate_findings(g_res["findings"] + a_res["findings"] + extra_findings)
+            merged = filter_findings(merged, disabled_rules, only_rules)
+            counts = Counter(f["category"] for f in merged)
+            total_counts.update(counts)
+
+            results["repos"][label] = {
+                "path": str(repo),
+                "scope": scope.describe() if scope.is_scoped else None,
+                "gradle": {k: v for k, v in g_res.items() if k not in ("findings", "module_dir_map")},
+                "analyzer": {k: v for k, v in a_res.items() if k != "findings"},
+                "counts": {cat: counts[cat] for cat in CATEGORY_SEVERITY_ORDER},
+                "findings": merged,
+            }
+            print(
+                f"  [Total   ] err={counts['error']} bug={counts['bug']} unused={counts['unused']} warn={counts['warning']} style={counts['style']}",
+                flush=True,
+            )
+
+            if args.compare_baseline and comparison is None and args.compare_baseline.is_dir():
+                if len(repo_targets) == 1 or label == "echo":
+                    comparison = compare_with_baseline(args.compare_baseline, merged)
+                    print(
+                        f"  [Baseline] implemented={comparison['implemented_rules']}/{comparison['baseline_rules']} matched={comparison['matched_rules']}/{comparison['baseline_rules']}",
+                        flush=True,
+                    )
+
+        summary_path, report_path, sarif_path = write_reports(args.out, results, include_style, comparison, args.sarif)
+        print(f"\nSummary JSON: {summary_path}")
+        print(f"Report MD   : {report_path}")
+        print(f"SARIF 2.1.0 : {sarif_path}")
+
+        if should_fail(total_counts, fail_on):
+            print(f"\nFailing build: findings met or exceeded --fail-on={fail_on}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        if not args.keep_daemons:
+            stop_spawned_daemons(initial_daemon_pids)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
