@@ -1,0 +1,1 @@
+"""inspektor CLI package."""
